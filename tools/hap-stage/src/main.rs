@@ -117,7 +117,7 @@ const FRONT: Camera = Camera { yaw: 0., pitch: 14., dist: 66., at: [0., 7., -14.
 impl App {
     fn new(cc: &eframe::CreationContext, args: Vec<PathBuf>) -> App {
         fonts(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
         let (stage, message) = default_stage();
         let mut a = App { stage, stage_new: true, files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), cam: FRONT, flat: false, labels: true, message, meter: (0., 0, 0.), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
         a.song.assign = vec![None; a.stage.screens.len()];
