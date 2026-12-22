@@ -111,6 +111,7 @@ pub struct Renderer {
     solid: Vec<Mesh>,
     flat: Vec<Mesh>,
     grid: Mesh,
+    body: Mesh, // 升起的台身
     tex: Vec<Vec<Texture>>,
     pub error: Option<String>,
     pub upload_ms: f32, // 最近一次換格的上傳時間
@@ -156,21 +157,26 @@ impl Renderer {
                 let k = i as f32 * 5.;
                 for p in [[k, -60.], [k, 60.], [-60., k], [60., k]] { g.extend([p[0], 0., p[1], 0., 0.]) }
             }
-            Ok(Renderer { prog, solid: vec![], flat: vec![], grid: mesh(gl, &g), tex: vec![], error: None, upload_ms: 0. })
+            Ok(Renderer { prog, solid: vec![], flat: vec![], grid: mesh(gl, &g), body: mesh(gl, &[]), tex: vec![], error: None, upload_ms: 0. })
         }
     }
 
     pub fn set_stage(&mut self, gl: &glow::Context, screens: &[Screen]) {
         unsafe {
-            for m in self.solid.drain(..).chain(self.flat.drain(..)) { gl.delete_vertex_array(m.vao); gl.delete_buffer(m.buf) }
+            for m in self.flat.drain(..) { gl.delete_vertex_array(m.vao); gl.delete_buffer(m.buf) }
             for i in 0..self.tex.len() { self.clear(gl, i) }
         }
-        self.solid = screens.iter().map(|s| mesh(gl, &s.vertices)).collect();
         self.flat = flat_layout(screens).0.iter().map(|&[x, y, w, h]| {
             let p = |u: f32, v: f32| [x + w * u, y + h * v, 0., u, v];
             mesh(gl, &[p(0., 0.), p(0., 1.), p(1., 1.), p(0., 0.), p(1., 1.), p(1., 0.)].concat())
         }).collect();
         self.tex = screens.iter().map(|_| vec![]).collect();
+    }
+
+    pub fn set_pose(&mut self, gl: &glow::Context, screens: &[Screen], body: &[f32]) {
+        let old = std::mem::replace(&mut self.body, mesh(gl, body));
+        for m in self.solid.drain(..).chain([old]) { unsafe { gl.delete_vertex_array(m.vao); gl.delete_buffer(m.buf) } }
+        self.solid = screens.iter().map(|s| mesh(gl, &s.vertices)).collect();
     }
 
     fn clear(&mut self, gl: &glow::Context, i: usize) {
@@ -239,6 +245,9 @@ impl Renderer {
                 gl.uniform_4_f32(loc("color").as_ref(), 0.12, 0.13, 0.15, 1.);
                 gl.bind_vertex_array(Some(self.grid.vao));
                 gl.draw_arrays(glow::LINES, 0, self.grid.n);
+                gl.uniform_4_f32(loc("color").as_ref(), 0.075, 0.08, 0.095, 1.);
+                gl.bind_vertex_array(Some(self.body.vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, self.body.n);
             }
             for (i, it) in s.items.iter().enumerate() {
                 let m = if s.flat { &self.flat[i] } else { &self.solid[i] };

@@ -89,6 +89,10 @@ impl Song {
 struct App {
     stage: Stage,
     stage_new: bool,
+    lifts: Vec<f32>, // 每座升降台目前的高度（公尺）
+    posed: Vec<stage::Screen>, // 升降後的螢幕位置
+    pose_new: bool,
+    lifts_saved: Vec<f32>,
     files: Vec<PathBuf>,
     songs: Vec<String>,
     song_id: String,
@@ -125,7 +129,8 @@ impl App {
         fonts(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let (stage, message) = default_stage();
-        let mut a = App { stage, stage_new: true, files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), cam: FRONT, flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
+        let mut a = App { stage, stage_new: true, lifts: vec![], posed: vec![], pose_new: true, lifts_saved: vec![], files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), cam: FRONT, flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
+        a.reset_lifts();
         a.cache_size = proxy::usage(&a.cache, false);
         a.song.assign = vec![None; a.stage.screens.len()];
         a.slot_of = vec![None; a.stage.screens.len()];
@@ -136,7 +141,7 @@ impl App {
     fn open(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
         if let Some(j) = paths.iter().find(|p| p.extension().is_some_and(|e| e == "json")) {
             match Stage::load(j) {
-                Ok(s) => { self.stage = s; self.stage_new = true; self.message.clear(); self.load_song(ctx) }
+                Ok(s) => { self.stage = s; self.stage_new = true; self.reset_lifts(); self.message.clear(); self.load_song(ctx) }
                 Err(e) => self.message = e,
             }
             return;
@@ -201,6 +206,52 @@ impl App {
         self.cache_size = proxy::usage(&self.cache, false);
     }
 
+    /// 讀回上次設定的高度
+    fn reset_lifts(&mut self) {
+        let old: std::collections::HashMap<String, f32> = std::fs::read_to_string(lift_note()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        self.lifts = self.stage.lifts.iter().map(|l| old.get(&l.name).copied().filter(|h| h.is_finite()).unwrap_or(0.).clamp(0., l.max)).collect();
+        self.lifts_saved = self.lifts.clone();
+        self.pose_new = true;
+    }
+
+    fn lift_ui(&mut self, ui: &mut egui::Ui) {
+        if self.stage.lifts.is_empty() { return }
+        let old = self.lifts.clone();
+        egui::CollapsingHeader::new(RichText::new("升降台高度").strong()).default_open(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("全部降平").clicked() { self.lifts.fill(0.) }
+                if ui.button("露出立面").on_hover_text("中央最高、往外遞減，A／B／C 立面都看得到").clicked() {
+                    for (l, h) in self.stage.lifts.iter().zip(&mut self.lifts) {
+                        *h = match l.group.as_str() { "A" => 2., "B" => 1.3, "C" => 0.8, _ => 0. };
+                    }
+                }
+                if ui.button("全部升 2 米").clicked() { for (l, h) in self.stage.lifts.iter().zip(&mut self.lifts) { *h = l.max.min(2.) } }
+            });
+            ui.spacing_mut().slider_width = 170.;
+fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::Slider::new(h, 0.0..=max).step_by(0.05).fixed_decimals(2).suffix(" m").text(name.to_string()) }
+            let mut groups: Vec<&str> = self.stage.lifts.iter().map(|l| l.group.as_str()).collect();
+            groups.dedup();
+            for g in groups {
+                let ids: Vec<usize> = (0..self.lifts.len()).filter(|&i| self.stage.lifts[i].group == g).collect();
+                // 整組一起調；各塊不同高時顯示最高的
+                let max = ids.iter().map(|&i| self.stage.lifts[i].max).fold(f32::MAX, f32::min);
+                let mut all = ids.iter().map(|&i| self.lifts[i]).fold(0., f32::max).min(max);
+                if ui.add(slider(&mut all, max, &format!("{g} 全部"))).changed() { for &i in &ids { self.lifts[i] = all } }
+                egui::CollapsingHeader::new(format!("{g} 單獨調整")).id_salt(("lift", g)).show(ui, |ui| {
+                    for &i in &ids { let l = &self.stage.lifts[i]; ui.add(slider(&mut self.lifts[i], l.max, &l.name)); }
+                });
+            }
+        });
+        if self.lifts != old { self.pose_new = true }
+        // 放開滑鼠後才存檔
+        if self.lifts_saved != self.lifts && !ui.input(|i| i.pointer.any_down()) {
+            self.lifts_saved = self.lifts.clone();
+            let m: std::collections::BTreeMap<&str, f32> = self.stage.lifts.iter().map(|l| l.name.as_str()).zip(self.lifts.iter().copied()).collect();
+            let _ = std::fs::create_dir_all(proxy::default_dir());
+            let _ = std::fs::write(lift_note(), serde_json::to_string(&m).unwrap_or_default());
+        }
+    }
+
     fn cache_ui(&mut self, ui: &mut egui::Ui) {
         let busy = self.check.as_ref().is_some_and(|c| c.result.lock().unwrap().is_none());
         egui::CollapsingHeader::new(format!("順播檔　{:.1} GB", self.cache_size as f64 / 1e9)).show(ui, |ui| {
@@ -254,6 +305,8 @@ impl App {
         let done = self.check.as_ref().map_or(0, |c| c.clips.load(Relaxed));
         if done != self.linked { self.linked = done; if done > 0 { self.link() } }
         self.cache_ui(ui);
+        ui.separator();
+        self.lift_ui(ui);
         ui.separator();
         let have = self.song.assign.iter().flatten().count();
         ui.label(RichText::new(format!("螢幕　{have} / {} 有檔案", self.stage.screens.len())).strong());
@@ -444,12 +497,14 @@ impl App {
         let scene = Mutex::new(Scene { vp, flat: self.flat, items, uploads: uploads.into_iter().filter_map(|(i, p)| Some((screen_of(i)?, p))).collect(), clear: std::mem::take(&mut self.clear) });
         let rend = self.renderer.clone();
         let stage = std::mem::take(&mut self.stage_new).then(|| self.stage.screens.clone());
+        let pose = (std::mem::take(&mut self.pose_new) || stage.is_some()).then(|| { let p = self.stage.pose(&self.lifts); self.posed = p.0.clone(); p });
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
             let gl = painter.gl();
             let mut g = rend.lock().unwrap();
             let slot = g.get_or_insert_with(|| Renderer::new(gl));
             if let Ok(r) = slot {
                 if let Some(s) = &stage { r.set_stage(gl, s) }
+                if let Some(p) = &pose { r.set_pose(gl, &p.0, &p.1) }
                 let mut s = scene.lock().unwrap();
                 r.paint(gl, &s);
                 s.uploads.clear();
@@ -465,7 +520,7 @@ impl App {
         for (k, s) in self.stage.screens.iter().enumerate() {
             let st = state(k).map_or("", |s| if s.0.visible { s.1 } else { "" });
             if !self.labels && st.is_empty() { continue }
-            let p = if self.flat { let t = tiles[k]; Some([t[0], t[1], 0.]) } else { anchor(s) };
+            let p = if self.flat { let t = tiles[k]; Some([t[0], t[1], 0.]) } else { anchor(&self.posed[k]) };
             let Some((x, y)) = p.and_then(|p| view::project(&vp, p)) else { continue };
             let pos = rect.min + egui::vec2(x * rect.width(), y * rect.height());
             if !rect.contains(pos) { continue }
@@ -557,6 +612,8 @@ fn fonts(ctx: &egui::Context) {
     }
 }
 
+fn lift_note() -> PathBuf { proxy::default_dir().join("lifts.json") }
+
 fn cache_note() -> PathBuf { proxy::default_dir().join("location.txt") }
 
 /// HAP_STAGE_CACHE > 使用者選過的位置 > 預設
@@ -568,7 +625,7 @@ fn default_stage() -> (Stage, String) {
     let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("stage.json"))).filter(|p| p.exists());
     match Stage::load(&near.unwrap_or_else(|| "stage.json".into())) {
         Ok(s) => (s, String::new()),
-        Err(e) => (Stage { fps: 30., screens: vec![] }, format!("{e}\n請把 stage.json 放在程式旁邊，或按「載入舞台檔」")),
+        Err(e) => (Stage { fps: 30., screens: vec![], lifts: vec![] }, format!("{e}\n請把 stage.json 放在程式旁邊，或按「載入舞台檔」")),
     }
 }
 
