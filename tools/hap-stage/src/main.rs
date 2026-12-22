@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod check;
 mod hap;
+mod library;
 mod player;
 mod proxy;
 mod sound;
@@ -110,6 +111,7 @@ struct App {
     load: [f64; 4], // 硬碟 MB/s、每格讀取/解壓/上傳毫秒
     cache: PathBuf,
     cache_size: u64,
+    library: Vec<library::Entry>, // 已有順播檔的歌
     linked: usize, // 檢查中已接上幾支順播檔
     began: std::time::Instant,
     last_shown: Option<usize>,
@@ -129,9 +131,10 @@ impl App {
         fonts(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let (stage, message) = default_stage();
-        let mut a = App { stage, stage_new: true, lifts: vec![], posed: vec![], pose_new: true, lifts_saved: vec![], files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), cam: FRONT, flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
+        let mut a = App { stage, stage_new: true, lifts: vec![], posed: vec![], pose_new: true, lifts_saved: vec![], files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), cam: FRONT, flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, library: vec![], linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
         a.reset_lifts();
         a.cache_size = proxy::usage(&a.cache, false);
+        a.library = library::load(&a.cache);
         a.song.assign = vec![None; a.stage.screens.len()];
         a.slot_of = vec![None; a.stage.screens.len()];
         if !args.is_empty() { a.open(&args, &cc.egui_ctx) }
@@ -203,7 +206,70 @@ impl App {
                 if p.slots[i].proxy.is_none() { let x = proxy::load(&self.cache, &p.slots[i].clip); p.set_proxy(i, x.map(Arc::new)) }
             }
         }
+        if let Some(e) = self.entry() {
+            if let Err(e) = library::put(&self.cache, e) { self.message = format!("無法記住這首歌：{e}") }
+        }
         self.cache_size = proxy::usage(&self.cache, false);
+        self.library = library::load(&self.cache);
+    }
+
+    /// 目前這首歌要記到清單的內容；沒有順播檔就不記
+    fn entry(&self) -> Option<library::Entry> {
+        let p = self.player.as_ref()?;
+        let files: Vec<String> = p.slots.iter().filter_map(|s| Some(s.proxy.as_ref()?.path.file_name()?.to_string_lossy().into_owned())).collect();
+        if files.is_empty() { return None }
+        let paths: Vec<PathBuf> = p.slots.iter().filter_map(|s| std::path::absolute(&s.clip.path).ok()).collect();
+        let mut dirs: Vec<PathBuf> = paths.iter().filter_map(|p| Some(p.parent()?.to_path_buf())).collect();
+        dirs.sort();
+        dirs.dedup();
+        Some(library::Entry { id: self.song_id.clone(), title: library::title(&self.song_id, paths.first()?), dirs, total: p.slots.len(), ready: files.len(), files, size: 0 })
+    }
+
+    fn library_ui(&mut self, ui: &mut egui::Ui) {
+        if self.library.is_empty() { return }
+        let busy = self.check.as_ref().is_some_and(|c| c.result.lock().unwrap().is_none());
+        let now = self.entry().map(|e| (e.id, e.dirs));
+        let (mut open, mut gone) = (None, None);
+        egui::CollapsingHeader::new(RichText::new(format!("有順播檔的歌　{} 首", self.library.len())).strong()).id_salt("library").default_open(true).show(ui, |ui| {
+            if busy { ui.weak("檢查中，完成或停止後才能切換"); }
+            ui.add_enabled_ui(!busy, |ui| egui::ScrollArea::vertical().id_salt("library").max_height(180.).show(ui, |ui| for (i, e) in self.library.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let on = now.as_ref().is_some_and(|n| n.0 == e.id && n.1 == e.dirs);
+                    let part = if e.ready < e.total { format!("　{}/{} 支", e.ready, e.total) } else { String::new() };
+                    let place = e.dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("\n");
+                    if ui.small_button("刪除").on_hover_text("只刪這首的順播檔，原始檔不會更動").clicked() { gone = Some(i) }
+                    let text = format!("{}　{:.1} GB{part}", e.title, e.size as f64 / 1e9);
+                    if ui.add(egui::Button::new(text).selected(on).truncate()).on_hover_text(place).clicked() && !on { open = Some(i) }
+                });
+            }));
+        });
+        if let Some(e) = open.map(|i| self.library[i].clone()) { self.open_entry(&e, ui.ctx()) }
+        if let Some(e) = gone.map(|i| self.library[i].clone()) {
+            let on = now.is_some_and(|n| n.0 == e.id && n.1 == e.dirs);
+            if on { self.player = None } // 先關閉使用中的檔案
+            if let Err(e) = library::remove(&self.cache, &e) { self.message = format!("無法刪除順播檔：{e}") }
+            if on { self.rebuild(ui.ctx()) } else {
+                self.cache_size = proxy::usage(&self.cache, false);
+                self.library = library::load(&self.cache);
+            }
+        }
+    }
+
+    /// 重新讀原始檔的資料夾，才會用到最新輸出的版本
+    fn open_entry(&mut self, e: &library::Entry, ctx: &egui::Context) {
+        let files = movs(&e.dirs);
+        if !files.iter().any(|f| song_of(f) == e.id) {
+            self.message = format!("找不到「{}」的原始檔，請確認硬碟已接上：{}", e.title, e.dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("、"));
+            return;
+        }
+        self.message.clear();
+        self.songs = files.iter().map(|f| song_of(f)).collect();
+        self.songs.sort();
+        self.songs.dedup();
+        self.files = files;
+        self.song_id = e.id.clone();
+        self.player = None; // 新的歌從頭開始
+        self.load_song(ctx);
     }
 
     /// 讀回上次設定的高度
@@ -287,6 +353,7 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
             }
         });
         if !self.message.is_empty() { ui.colored_label(RED, &self.message); }
+        self.library_ui(ui);
         if self.songs.len() > 1 {
             let mut pick = self.song_id.clone();
             let title = |s: &str| if s.is_empty() { "（沒有曲目編號）".to_string() } else { s.to_string() };
