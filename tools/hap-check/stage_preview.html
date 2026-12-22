@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<title>HAP 舞台即時預覽</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:grid;grid-template:1fr auto/1fr 300px;background:#15171b;color:#e6e8ec;font:14px/1.5 system-ui,"Microsoft JhengHei","PingFang TC","Noto Sans CJK TC",sans-serif}
+#view{position:relative;overflow:hidden;min-width:0;min-height:0}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+#labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.tag{position:absolute;left:0;top:0;padding:1px 7px;border-radius:3px;background:#000b;white-space:nowrap;font-size:12px}
+.tag.bad{background:#c40018;font-weight:700}
+.tag.sel{outline:2px solid #ffb938}
+#empty{position:absolute;inset:0;display:grid;place-content:center;text-align:center;pointer-events:none;font-size:17px;color:#aab0ba}
+#empty b{font-size:24px;color:#fff}
+aside{overflow:auto;padding:14px;background:#1e2127;border-left:1px solid #343942}
+h2{font-size:13px;margin:18px 0 6px;color:#aab0ba}h2:first-child{margin-top:0}
+button,select,input[type=number],label.btn{font:inherit;color:inherit;background:#2c313a;border:1px solid #454c58;border-radius:5px;padding:4px 10px}
+button,label.btn{cursor:pointer;display:inline-block}button:hover,label.btn:hover{background:#3a414d}
+button:focus-visible,input:focus-visible,select:focus-visible,label.btn:focus-within{outline:2px solid #ffb938}
+.row{display:flex;flex-wrap:wrap;gap:6px}
+#list div{padding:5px 8px;border-radius:4px;cursor:pointer;overflow-wrap:anywhere}
+#list div.sel{background:#3b3420}#list small{color:#aab0ba;display:block}
+#edit label{display:grid;grid-template-columns:1fr 120px;align-items:center;margin:4px 0}
+#edit input,#edit select{width:120px}
+#msg{color:#ff9a9a;white-space:pre-line}
+footer{grid-column:1/3;display:flex;gap:10px;align-items:center;padding:10px 14px;background:#1e2127;border-top:1px solid #343942}
+#seek{flex:1;min-width:80px}#tc,#rate{font-variant-numeric:tabular-nums;white-space:nowrap}
+#rate.slow{color:#ffb938}
+body.full{grid-template-columns:1fr 0}body.full aside{display:none}
+.help{color:#aab0ba;font-size:12px}
+</style>
+<div id="view"><canvas id="gl"></canvas><div id="labels"></div>
+<div id="empty"><div><b>把 8 支 HAP 影片（.mov）拖到這裡</b><br>影片只在這台電腦讀取，不會上傳</div></div></div>
+<aside>
+<h2>影片</h2>
+<div class="row"><label class="btn">選擇影片<input id="files" type="file" multiple accept=".mov,video/quicktime" style="position:absolute;opacity:0;width:1px"></label></div>
+<div id="msg" role="status"></div><div id="list"></div>
+<h2>快速排列</h2>
+<div class="row"><button data-layout="wall">上下兩排</button><button data-layout="row">一字排開</button><button data-layout="arc">弧形</button></div>
+<h2>視角</h2>
+<div class="row"><button data-cam="front">正面</button><button data-cam="seat">觀眾席</button><button data-cam="top">俯視</button></div>
+<div id="edit" hidden><h2>選取的螢幕</h2>
+<label>影片<select id="clipsel"></select></label>
+<label>左右 X（m）<input type="number" step="0.1" data-k="x"></label>
+<label>中心高度 Y（m）<input type="number" step="0.1" data-k="y"></label>
+<label>前後 Z（m）<input type="number" step="0.1" data-k="z"></label>
+<label>寬度（m）<input type="number" step="0.1" min="0.1" data-k="w"></label>
+<label>水平轉角（°）<input type="number" step="5" data-k="yaw"></label>
+<label>俯仰（°）<input type="number" step="5" data-k="pitch"></label></div>
+<h2>舞台檔</h2>
+<div class="row"><button id="save">儲存舞台</button><label class="btn">載入舞台<input id="load" type="file" accept=".json" style="position:absolute;opacity:0;width:1px"></label></div>
+<h2>操作</h2>
+<div class="help">拖螢幕：移動，靠近其他螢幕會自動對齊（按 Alt 不對齊）<br>Shift＋拖螢幕：前後移動<br>拖空白處：旋轉視角<br>右鍵拖：平移　滾輪：縮放<br>空白鍵：播放　←→：逐格（Shift 10 格）</div>
+</aside>
+<footer>
+<button id="play">播放</button><button id="prev" aria-label="上一格">◀ 1 格</button><button id="next" aria-label="下一格">1 格 ▶</button>
+<input id="seek" type="range" min="0" max="0" value="0" aria-label="時間軸"><span id="tc">00:00:00:00　#0</span><span id="rate"></span>
+<select id="stride" aria-label="播放密度"><option value="1">每格都播</option><option value="2">每 2 格播 1 格（較省效能）</option></select>
+<label><input id="showtags" type="checkbox" checked> 名稱</label><button id="full">全螢幕</button>
+</footer>
+<script id="worker" type="text/plain">
+// HAP 解碼：Snappy 在 CPU 解壓，得到的 DXT/BC 材質直接交給顯示卡
+// 原始碼在 snappy.c
+const WASM='AGFzbQEAAAABCQFgBH9/f38BfwIPAQNlbnYGbWVtb3J5AgACAwIBAAQFAXABAQEGCAF/AUGAiAQLBwUBAWQAAArOCQHLCQEKf0EAIQQCQCABQQFIDQAgACwAACIFQf8AcSEGAkACQCAFQX9MDQAgAEEBaiEFDAELIAFBAUYNASAALAABIgVB/wBxQQd0IAZyIQYCQCAFQX9MDQAgAEECaiEFDAELIAFBA0gNASAALAACIgVB/wBxQQ50IAZyIQYCQCAFQX9MDQAgAEEDaiEFDAELIAFBA0YNASAALAADIgVB/wBxQRV0IAZyIQYCQCAFQX9MDQAgAEEEaiEFDAELIAFBBUgNAUEAIQQgACwABCIHQQBIDQEgAEEFaiEFIAdBHHQgBnIhBgtBACEEIAZBf2ogA08NACACIAZqIQgCQAJAIAUgACABaiIJSQ0AIAIhAAwBCyACIQADQCAFQQFqIQECQAJAAkACQAJAAkAgBS0AACIEQQNxDgMAAQIDCyAEQQJ2IQoCQAJAIARB7QFPDQAgASELDAELAkAgCSABayAKQUVqIgVPDQBBAA8LIAEgBWohCyABKAIAQX9BICAFQQN0a3ZxIQoLQQAhBCAKIAkgC2tPDQcgCiAIIABrTw0HIApBBHZBAWoiBEEDcSEDQQAhBQJAIApBMEkNACAEQfz///8BcSEHQQAhBQNAIAAgBWoiBCALIAVqIgH9AAAA/QsAACAEQRBqIAFBEGr9AAAA/QsAACAEQSBqIAFBIGr9AAAA/QsAACAEQTBqIAFBMGr9AAAA/QsAACAFQcAAaiEFIAdBfGoiBw0ACwsCQCADRQ0AIAsgBWohBCAAIAVqIQUDQCAFIAT9AAAA/QsAACAEQRBqIQQgBUEQaiEFIANBf2oiAw0ACwsgCyAKQQFqIgpqIQUMBAsCQCABIAlJDQBBAA8LIAVBAmohDCAEQQN0QYAOcSAFLQABciELIARBAnZBB3FBBGohCgwCCwJAIAkgAWtBAk4NAEEADwsgBUEDaiEMIARBAnZBAWohCiAFLwABIQsMAQsCQCAJIAFrQQRODQBBAA8LIAVBBWohDCAEQQJ2QQFqIQogBSgCASELC0EAIQQgC0UNAyALIAAgAmtLDQMgCiAIIABrSw0DIAAgC2shBwJAAkAgC0EQSQ0AIAAgB/0AAAD9CwAAIApBEUkNASAAIAf9AAAQ/QsAECAKQSFJDQEgACAH/QAAIP0LACAgCkExSQ0BIAAgB/0AADD9CwAwDAELAkAgC0EHSw0AIApBA3EhA0EAIQUCQCAKQQRJDQAgCkH8AHEhDUEAIQUDQCAAIAVqIgQgByAFaiIBLQAAOgAAIARBAWogAUEBai0AADoAACAEQQJqIAFBAmotAAA6AAAgBEEDaiABQQNqLQAAOgAAIA0gBUEEaiIFRw0ACwsgA0UNAUEAIAtrIQQgACAFaiEFA0AgBSAFIARqLQAAOgAAIAVBAWohBSADQX9qIgMNAAwCCwsgACAHKQMANwMAIApBCUkNACAAIAcpAwg3AwggCkERSQ0AIAAgBykDEDcDECAKQRlJDQAgACAHKQMYNwMYIApBIUkNACAAIAcpAyA3AyAgCkEpSQ0AIAAgBykDKDcDKCAKQTFJDQAgACAHKQMwNwMwIApBOUkNACAAIAcpAzg3AzgLIAwhBQsgACAKaiEAIAUgCUkNAAsLIAZBACAAIAhGGyEECyAECw==';
+const mem=new WebAssembly.Memory({initial:32}),SRC=65536;
+const wasm=WebAssembly.instantiate(Uint8Array.from(atob(WASM),c=>c.charCodeAt(0)),{env:{memory:mem}}).then(r=>r.instance.exports.d);
+let unpack;
+function snappy(src){
+  let n=0,sh=0,p=0,b;do{b=src[p++];n+=(b&127)*2**sh;sh+=7}while(b&128);
+  if(!(n>0&&n<=1<<28))throw Error('snappy length');
+  const dst=(SRC+src.length+127)&~63,need=dst+n+64;
+  if(need>mem.buffer.byteLength)mem.grow(Math.ceil((need-mem.buffer.byteLength)/65536));
+  const m=new Uint8Array(mem.buffer);m.set(src,SRC);
+  if(unpack(SRC,src.length,dst,n)!==n)throw Error('snappy data');
+  return m.slice(dst,dst+n);
+}
+function section(b,p){
+  let size=b[p]|b[p+1]<<8|b[p+2]<<16,type=b[p+3],at=p+4;
+  if(!size){size=(b[p+4]|b[p+5]<<8|b[p+6]<<16|b[p+7]<<24)>>>0;at=p+8}
+  if(!(at+size<=b.length))throw Error('section size');
+  return{type,data:b.subarray(at,at+size),end:at+size};
+}
+function image(s){
+  const comp=s.type>>4,fmt=s.type&15;
+  if(comp===10)return{fmt,data:s.data.slice()};
+  if(comp===11)return{fmt,data:snappy(s.data)};
+  if(comp!==12)throw Error('compressor');
+  const info=section(s.data,0),body=s.data.subarray(info.end);let kinds,sizes,offs;
+  const u32=d=>{const v=new DataView(d.buffer,d.byteOffset,d.length),a=[];for(let i=0;i+4<=d.length;i+=4)a.push(v.getUint32(i,true));return a};
+  for(let p=0;p<info.data.length;){const c=section(info.data,p);p=c.end;
+    if(c.type===2)kinds=c.data;else if(c.type===3)sizes=u32(c.data);else if(c.type===4)offs=u32(c.data)}
+  let at=0;const parts=[...kinds].map((k,i)=>{const o=offs?offs[i]:at;at=o+sizes[i];
+    if(at>body.length)throw Error('chunk');
+    const d=body.subarray(o,at);return k===11?snappy(d):d});
+  const out=new Uint8Array(parts.reduce((a,d)=>a+d.length,0));let o=0;for(const d of parts){out.set(d,o);o+=d.length}
+  return{fmt,data:out};
+}
+function decode(b){
+  const top=section(b,0);if(top.type!==13)return[image(top)];
+  const r=[];for(let p=0;p<top.data.length;){const s=section(top.data,p);p=s.end;r.push(image(s))}return r;
+}
+let file;
+onmessage=async({data:m})=>{
+  if(m.file){file=m.file;return}
+  try{
+    unpack=await wasm;
+    const planes=decode(new Uint8Array(await file.slice(m.offset,m.offset+m.size).arrayBuffer()));
+    postMessage({s:m.s,planes},planes.map(p=>p.data.buffer));
+  }catch(e){postMessage({s:m.s,error:String(e.message||e)})}
+};
+</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),D=Math.PI/180;
+const LEAD=6,KEY='hap-stage-layout';
+let clips=[],screens=[],base=30,total=0,stride=1;
+let playing=false,clock=0,shown=-1,target=0,last=0,selected=-1;
+let cam={yaw:0,pitch:5,dist:22,t:[0,3,0]};
+
+/* ---------- MOV 解析 ---------- */
+async function bytes(f,a,n){return new DataView(await f.slice(a,a+n).arrayBuffer())}
+const cc=(v,p)=>String.fromCharCode(v.getUint8(p),v.getUint8(p+1),v.getUint8(p+2),v.getUint8(p+3));
+function boxes(v,a,b){const r=[];while(a+8<=b){let n=v.getUint32(a),h=8;if(n===1){n=Number(v.getBigUint64(a+8));h=16}if(n===0)n=b-a;if(n<h||a+n>b)break;r.push({t:cc(v,a+4),a:a+h,b:a+n});a+=n}return r}
+async function openClip(file){
+  let p=0,moov;
+  while(p+8<=file.size){
+    const v=await bytes(file,p,16);let n=v.getUint32(0),h=8;
+    if(n===1&&v.byteLength>=16){n=Number(v.getBigUint64(8));h=16}if(n===0)n=file.size-p;
+    if(n<h)break;
+    if(cc(v,4)==='moov'){moov=await bytes(file,p+h,n-h);break}p+=n;
+  }
+  if(!moov)throw Error('檔案不完整或不是 MOV');
+  const v=moov,find=(b,...path)=>path.reduce((x,t)=>x&&boxes(v,x.a,x.b).find(y=>y.t===t),b);
+  for(const trak of boxes(v,0,v.byteLength).filter(b=>b.t==='trak')){
+    const mdia=find(trak,'mdia'),hdlr=find(mdia,'hdlr');
+    if(!hdlr||cc(v,hdlr.a+8)!=='vide')continue;
+    const stbl=find(mdia,'minf','stbl'),g=t=>find(stbl,t),sd=g('stsd').a+8,codec=cc(v,sd+4);
+    if(!/^Hap/.test(codec))throw Error(`編碼是 ${codec}，不是 HAP`);
+    const width=v.getUint16(sd+32),height=v.getUint16(sd+34);
+    const md=find(mdia,'mdhd').a,scale=v.getUint32(md+(v.getUint8(md)?20:12));
+    const z=g('stsz').a,fixed=v.getUint32(z+4),count=v.getUint32(z+8);
+    const size=i=>fixed||v.getUint32(z+12+i*4);
+    const co=g('stco')||g('co64'),wide=co.t==='co64',nc=v.getUint32(co.a+4);
+    const sc=g('stsc').a,ns=v.getUint32(sc+4),samples=[];
+    for(let c=0,e=0;c<nc&&samples.length<count;c++){
+      while(e+1<ns&&v.getUint32(sc+8+(e+1)*12)<=c+1)e++;
+      let off=wide?Number(v.getBigUint64(co.a+8+c*8)):v.getUint32(co.a+8+c*4);
+      for(let k=v.getUint32(sc+12+e*12);k>0&&samples.length<count;k--){const n=size(samples.length);samples.push({offset:off,size:n});off+=n}
+    }
+    const tt=g('stts').a,entries=[];for(let i=0;i<v.getUint32(tt+4);i++)entries.push([v.getUint32(tt+8+i*8),v.getUint32(tt+12+i*8)]);
+    const hist=new Map();for(const[n,d]of entries)hist.set(d,(hist.get(d)||0)+n);
+    const mode=[...hist].sort((a,b)=>b[1]-a[1])[0][0];
+    let sn=0,st=0;for(const[n,d]of entries)if(Math.abs(d-mode)<=1){sn+=n;st+=n*d}
+    const fps=scale*sn/st,frames=[];let t=0,i=0;
+    for(const[n,d]of entries)for(let k=0;k<n&&i<samples.length;k++,i++){frames[Math.round(t/scale*fps)]=i;t+=d}
+    if(!frames.length)throw Error('沒有任何影格');
+    const hold=[];let prev=0;for(let f=0;f<frames.length;f++){if(frames[f]!==undefined)prev=frames[f];hold[f]=prev}
+    return{file,name:file.name.replace(/\.[^.]+$/,''),codec,width,height,fps,samples,frames,hold,total:frames.length,ready:new Map(),pending:new Set(),tex:[],state:''};
+  }
+  throw Error('找不到視訊軌');
+}
+
+/* ---------- WebGL ---------- */
+const gl=$('gl').getContext('webgl2',{antialias:true});
+const S3=gl&&gl.getExtension('WEBGL_compressed_texture_s3tc'),RG=gl&&gl.getExtension('EXT_texture_compression_rgtc'),B7=gl&&gl.getExtension('EXT_texture_compression_bptc');
+if(!S3)$('msg').textContent='這個瀏覽器或顯示卡不支援 HAP 材質，請用電腦版 Chrome 或 Edge，並開啟硬體加速。';
+const FORMATS={11:S3&&S3.COMPRESSED_RGB_S3TC_DXT1_EXT,14:S3&&S3.COMPRESSED_RGBA_S3TC_DXT5_EXT,15:S3&&S3.COMPRESSED_RGBA_S3TC_DXT5_EXT,1:RG&&RG.COMPRESSED_RED_RGTC1_EXT,12:B7&&B7.COMPRESSED_RGBA_BPTC_UNORM_EXT};
+function program(vs,fs){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){const o=gl.createShader(t);gl.shaderSource(o,'#version 300 es\nprecision highp float;\n'+s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(o));gl.attachShader(p,o)}gl.linkProgram(p);return new Proxy({p},{get:(o,k)=>k in o?o[k]:o[k]=gl.getUniformLocation(p,k)})}
+let quad,lines,lineBuf;
+if(gl){
+  quad=program(`uniform mat4 vp;uniform vec3 c,r,u;uniform vec2 crop;out vec2 uv;
+  void main(){vec2 q=vec2(gl_VertexID&1,gl_VertexID>>1);uv=vec2(q.x,1.-q.y)*crop;q=q*2.-1.;gl_Position=vp*vec4(c+r*q.x+u*q.y,1);}`,
+  `in vec2 uv;out vec4 o;uniform sampler2D a,b;uniform int mode;uniform vec3 flat_;
+  void main(){if(!gl_FrontFacing||mode==0){o=vec4(gl_FrontFacing?flat_:vec3(.09),1);return;}
+  vec4 t=texture(a,uv);
+  if(mode==3||mode==4){float s=t.z*255./8.+1.;float co=(t.x-.50196078)/s,cg=(t.y-.50196078)/s;t=vec4(t.w+co-cg,t.w+cg,t.w-co-cg,1);}
+  if(mode==4)t.a=texture(b,uv).r;
+  if(mode==5)t=vec4(t.rrr,1);
+  o=vec4(clamp(t.rgb,0.,1.)*t.a,1);}`);
+  lines=program('in vec3 pos;uniform mat4 vp;void main(){gl_Position=vp*vec4(pos,1);}','uniform vec4 color;out vec4 o;void main(){o=color;}');
+  lineBuf=gl.createBuffer();gl.enable(gl.DEPTH_TEST);
+}
+function upload(c,planes){
+  planes.forEach((p,i)=>{
+    const f=FORMATS[p.fmt];if(!f)throw Error('顯示卡不支援此 HAP 格式');
+    const w=(c.width+3)&~3,h=(c.height+3)&~3,want=w*h/(p.fmt===11||p.fmt===1?2:1);
+    if(p.data.length<want)throw Error('材質大小不符');
+    let t=c.tex[i];gl.activeTexture(gl.TEXTURE0);
+    if(!t||t.fmt!==p.fmt){if(t)gl.deleteTexture(t.id);t=c.tex[i]={id:gl.createTexture(),fmt:p.fmt};gl.bindTexture(gl.TEXTURE_2D,t.id);gl.texStorage2D(gl.TEXTURE_2D,1,f,w,h);
+      for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v)}
+    else gl.bindTexture(gl.TEXTURE_2D,t.id);
+    gl.compressedTexSubImage2D(gl.TEXTURE_2D,0,0,0,w,h,f,p.data,0,want);
+  });
+  c.mode=planes.length>1?4:planes[0].fmt===15?3:planes[0].fmt===1?5:1;
+}
+
+/* ---------- 播放同步：8 支都備妥同一格才一起換畫面 ---------- */
+const local=(c,n)=>Math.floor(n/base*c.fps+1e-4);
+function sampleAt(c,n){const f=local(c,n);return f<c.total?c.hold[f]:-1}
+function schedule(n){
+  for(const c of clips){
+    const want=[];for(let k=0;k<LEAD;k++){const m=n+k*stride;if(k&&(m>=total||!playing&&k>1))break;const s=sampleAt(c,m);if(s>=0&&!want.includes(s))want.push(s)}
+    for(const s of c.ready.keys())if(!want.includes(s))c.ready.delete(s);
+    for(const s of want)if(!c.ready.has(s)&&!c.pending.has(s)&&c.pending.size<LEAD){c.pending.add(s);c.worker.postMessage({s,...c.samples[s]})}
+  }
+}
+const isReady=n=>clips.every(c=>{const s=sampleAt(c,n);return s<0||c.ready.has(s)});
+function present(n){
+  for(const c of clips){
+    const f=local(c,n),s=sampleAt(c,n);
+    if(s<0){c.state='已結束';c.current=-1;continue}
+    const r=c.ready.get(s);
+    if(!r.error&&c.current!==s)try{upload(c,r.planes);c.current=s}catch(e){r.error=e.message}
+    c.state=r.error?'影格損壞':c.frames[f]===undefined?'缺格':'';
+  }
+  shown=n;
+}
+let meterT=0,meterN=0;
+function tick(now){
+  const dt=Math.min(now-last,250)/1000;last=now;
+  if(clips.length){
+    if(playing){
+      clock+=dt*base;
+      if(clock>=total){clock=0;meterN=0;meterT=now}
+      target=Math.floor(clock/stride)*stride;
+      if(!isReady(target)&&target!==shown){ // 來不及就放慢，不偷偷跳格
+        const nx=shown+stride;if(shown>=0&&nx<=target)target=nx;
+        if(!isReady(target))clock=Math.min(clock,target+.5);else clock=target;
+      }
+    }
+    schedule(target);
+    if(target!==shown&&isReady(target)){present(target);$('seek').value=target}
+    if(playing&&now-meterT>1000){
+      const speed=(shown-meterN)/base/((now-meterT)/1000);
+      if(speed>=0){$('rate').textContent=`${Math.round(speed*100)}% 速度`;$('rate').className=speed<.95?'slow':''}
+      meterT=now;meterN=shown;
+    }
+    const n=Math.max(shown,0),b=Math.round(base),s=Math.floor(n/base+1e-6),p=x=>String(x).padStart(2,'0');
+    $('tc').textContent=`${p(s/3600|0)}:${p((s/60|0)%60)}:${p(s%60)}:${p(Math.min(b-1,n-Math.ceil(s*base-1e-6)))}　#${n}`;
+  }
+  if(gl)draw();requestAnimationFrame(tick);
+}
+function play(v){playing=v&&clips.length>0;if(playing&&target>=total-1)target=0;clock=target;meterT=performance.now();meterN=target;$('play').textContent=playing?'暫停':'播放';if(!playing)$('rate').textContent=''}
+function go(n){target=Math.max(0,Math.min(total-1,n));clock=target;meterN=target;meterT=performance.now()}
+function step(d){play(false);go(Math.max(shown,0)+d)}
+
+/* ---------- 3D ---------- */
+const add=(a,b,k=1)=>a.map((v,i)=>v+b[i]*k),dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const heightOf=s=>{const c=clips[s.clip];return s.w*(c?c.height/c.width:9/16)};
+function axes(s){const a=s.yaw*D,b=s.pitch*D,S=Math.sin(a),C=Math.cos(a),sp=Math.sin(b),cp=Math.cos(b);return{r:[C,0,-S],u:[S*sp,cp,C*sp],n:[S*cp,-sp,C*cp]}}
+function view(){
+  const a=cam.yaw*D,b=cam.pitch*D,back=[Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b)],r=[Math.cos(a),0,-Math.sin(a)],u=cross(back,r),eye=add(cam.t,back,cam.dist);
+  const cv=$('gl'),asp=cv.clientWidth/Math.max(1,cv.clientHeight),f=1/Math.tan(20*D),n=.1,z=500,A=(z+n)/(n-z),B=2*z*n/(n-z);
+  const e=[-dot(r,eye),-dot(u,eye),-dot(back,eye)],m=[];
+  for(let i=0;i<3;i++)m.push(r[i]*f/asp,u[i]*f,back[i]*A,-back[i]);
+  m.push(e[0]*f/asp,e[1]*f,e[2]*A+B,-e[2]);
+  return{eye,r,u,back,m,f,asp};
+}
+function project(V,p){const m=V.m,w=m[3]*p[0]+m[7]*p[1]+m[11]*p[2]+m[15],c=$('gl');return{w,x:((m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12])/w+1)/2*c.clientWidth,y:(1-(m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13])/w)/2*c.clientHeight}}
+function drawLines(V,pts,color){gl.useProgram(lines.p);gl.uniformMatrix4fv(lines.vp,false,V.m);gl.uniform4fv(lines.color,color);gl.bindBuffer(gl.ARRAY_BUFFER,lineBuf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(pts.flat()),gl.DYNAMIC_DRAW);const l=gl.getAttribLocation(lines.p,'pos');gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,3,gl.FLOAT,false,0,0);gl.drawArrays(gl.LINES,0,pts.length);gl.disableVertexAttribArray(l)}
+const grid=[];for(let i=-20;i<=20;i++)grid.push([i,0,-20],[i,0,20],[-20,0,i],[20,0,i]);
+function draw(){
+  const cv=$('gl'),q=Math.min(devicePixelRatio,2),W=Math.round(cv.clientWidth*q),H=Math.round(cv.clientHeight*q);
+  if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
+  gl.viewport(0,0,W,H);gl.clearColor(.06,.065,.08,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const V=view();drawLines(V,grid,[.19,.21,.25,1]);
+  screens.forEach((s,i)=>{
+    const c=clips[s.clip];if(!c)return;const A=axes(s),h=heightOf(s);
+    gl.useProgram(quad.p);gl.uniformMatrix4fv(quad.vp,false,V.m);gl.uniform3f(quad.c,s.x,s.y,s.z);
+    gl.uniform3fv(quad.r,A.r.map(v=>v*s.w/2));gl.uniform3fv(quad.u,A.u.map(v=>v*h/2));
+    gl.uniform2f(quad.crop,c.width/((c.width+3)&~3),c.height/((c.height+3)&~3));
+    gl.uniform3f(quad.flat_,.16,.16,.18);gl.uniform1i(quad.mode,c.tex.length&&c.state!=='已結束'?c.mode:0);
+    gl.uniform1i(quad.a,0);gl.uniform1i(quad.b,1);
+    c.tex.forEach((t,k)=>{gl.activeTexture(gl.TEXTURE0+k);gl.bindTexture(gl.TEXTURE_2D,t.id)});
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    if(i===selected||c.state){const o=[s.x,s.y,s.z].map((v,k)=>v+A.n[k]*.02),P=(a,b)=>add(add(o,A.r,a*s.w/2),A.u,b*h/2),k=[P(-1,-1),P(1,-1),P(1,1),P(-1,1)];
+      drawLines(V,[k[0],k[1],k[1],k[2],k[2],k[3],k[3],k[0]],c.state?[1,.1,.2,1]:[1,.73,.22,1])}
+  });
+  const L=$('labels');while(L.children.length<screens.length)L.append(document.createElement('div'));while(L.children.length>screens.length)L.lastChild.remove();
+  screens.forEach((s,i)=>{const c=clips[s.clip],e=L.children[i],A=axes(s),p=project(V,add(add([s.x,s.y,s.z],A.r,-s.w/2),A.u,heightOf(s)/2));
+    e.hidden=!c||p.w<=0||!($('showtags').checked||c.state);if(e.hidden)return;
+    const t=`${i+1}. ${c.name}${c.state?'　'+c.state:''}`;if(e.textContent!==t)e.textContent=t;
+    e.className='tag'+(c.state?' bad':'')+(i===selected?' sel':'');e.style.transform=`translate(${p.x+4}px,${p.y+4}px)`});
+}
+
+/* ---------- 舞台排列 ---------- */
+function layout(kind){
+  const n=screens.length;if(!n)return;
+  screens.forEach(s=>{const c=clips[s.clip];Object.assign(s,{w:c?c.width/480:4,z:0,yaw:0,pitch:0})});
+  const line=(row,y)=>{const sum=row.reduce((a,s)=>a+s.w,0);let x=-sum/2;for(const s of row){s.x=x+s.w/2;s.y=y+heightOf(s)/2;x+=s.w}};
+  if(kind==='wall'){const k=Math.ceil(n/2),lo=screens.slice(k);line(lo,1);line(screens.slice(0,k),1+Math.max(0,...lo.map(heightOf)))}
+  else line(screens,1);
+  if(kind==='arc'){const sum=screens.reduce((a,s)=>a+s.w,0),R=sum/(120*D);let a=-60*D;for(const s of screens){const half=Math.atan(s.w/2/R);a+=s.w/2/R;s.x=Math.sin(a)*R;s.z=R-Math.cos(a)*R;s.yaw=-a/D;s.w=2*R*Math.tan(half);a+=(s.w/2)/R}}
+  for(const s of screens)for(const k of['x','y','z','w','yaw'])s[k]=+s[k].toFixed(3);
+  camera('front');changed();
+}
+function camera(kind){
+  let x0=-1,x1=1,y1=2;for(const s of screens){x0=Math.min(x0,s.x-s.w/2);x1=Math.max(x1,s.x+s.w/2);y1=Math.max(y1,s.y+heightOf(s)/2)}
+  const cv=$('gl'),asp=cv.clientWidth/Math.max(1,cv.clientHeight),d=Math.max((x1-x0)/asp,y1)/(2*Math.tan(20*D))*1.1+.5;
+  cam={t:[(x0+x1)/2,y1/2,0],...(kind==='front'?{yaw:0,pitch:0,dist:d}:kind==='seat'?{yaw:-25,pitch:8,dist:d*1.1}:{yaw:0,pitch:89,dist:d*1.1})};
+}
+const data=()=>({version:1,screens:screens.map(({clip,x,y,z,w,yaw,pitch})=>({clip,x,y,z,w,yaw,pitch}))});
+function apply(d){
+  if(!d||!Array.isArray(d.screens)||!d.screens.length)throw Error('不是舞台檔');
+  const ok=d.screens.map(s=>{const o={};for(const k of['clip','x','y','z','w','yaw','pitch']){if(!Number.isFinite(s[k]))throw Error('舞台檔內容有誤');o[k]=s[k]}if(o.w<=0)throw Error('舞台檔內容有誤');return o});
+  screens=ok;
+  if(clips.length){screens=screens.filter(s=>s.clip<clips.length);clips.forEach((c,i)=>{if(!screens.some(s=>s.clip===i))screens.push({clip:i,x:0,y:2,z:2,w:c.width/480,yaw:0,pitch:0})})}
+  selected=-1;camera('front');changed();
+}
+function changed(){try{if(screens.length)localStorage.setItem(KEY,JSON.stringify(data()))}catch{}panel()}
+function panel(){
+  $('list').replaceChildren(...screens.map((s,i)=>{const c=clips[s.clip],e=document.createElement('div'),m=document.createElement('small');if(!c)return e;e.textContent=`${i+1}. ${c.name}`;m.textContent=`${c.codec}　${c.width}×${c.height}　${+c.fps.toFixed(3)}fps　${c.total} 格`;e.append(m);e.className=i===selected?'sel':'';e.onclick=()=>{selected=i;panel()};return e}));
+  const s=screens[selected];$('edit').hidden=!s;if(!s)return;
+  $('clipsel').replaceChildren(...clips.map((c,i)=>new Option(c.name,i,false,i===s.clip)));
+  for(const e of document.querySelectorAll('[data-k]'))if(e!==document.activeElement)e.value=+s[e.dataset.k].toFixed(3);
+}
+
+/* ---------- 載入 ---------- */
+let loading=0;
+async function openFiles(list){
+  const id=++loading,errors=[],opened=[];play(false);
+  const files=[...list].filter(f=>!f.name.startsWith('._')).sort((a,b)=>a.name.localeCompare(b.name,'zh-Hant',{numeric:true}));
+  for(const f of files)try{opened.push(await openClip(f))}catch(e){errors.push(`${f.name}：${e instanceof RangeError||e instanceof TypeError?'檔案結構損壞':e.message}`)}
+  if(id!==loading)return;
+  $('msg').textContent=errors.join('\n');if(!opened.length)return;
+  for(const c of clips){c.worker.terminate();for(const t of c.tex)gl.deleteTexture(t.id)}
+  clips=opened;const url=URL.createObjectURL(new Blob([$('worker').textContent],{type:'text/javascript'}));
+  for(const c of clips){c.worker=new Worker(url);c.worker.postMessage({file:c.file});c.worker.onmessage=({data:m})=>{c.pending.delete(m.s);c.ready.set(m.s,m)}}
+  const count=new Map();for(const c of clips){const k=c.fps.toFixed(3);count.set(k,(count.get(k)||0)+1)}
+  const top=[...count].sort((a,b)=>b[1]-a[1])[0][0];base=clips.find(c=>c.fps.toFixed(3)===top).fps;
+  total=Math.max(...clips.map(c=>Math.ceil(c.total/c.fps*base-1e-4)));
+  if(count.size>1)errors.push('注意：影片的 fps 不一致');
+  if(new Set(clips.map(c=>(c.total/c.fps).toFixed(2))).size>1)errors.push('注意：影片長度不一致');
+  $('msg').textContent=errors.join('\n');
+  $('seek').max=total-1;$('seek').value=0;shown=-1;selected=-1;go(0);$('empty').hidden=true;$('empty').style.display='none';
+  let saved;try{saved=JSON.parse(localStorage.getItem(KEY))}catch{}
+  screens=clips.map((_,i)=>({clip:i,x:0,y:2,z:0,w:4,yaw:0,pitch:0}));
+  if(saved&&saved.screens&&saved.screens.length===clips.length)try{apply(saved);return}catch{}
+  layout('wall');
+}
+
+/* ---------- 操作 ---------- */
+const cv=$('gl');let drag;
+function ray(e){const V=view(),b=cv.getBoundingClientRect(),x=((e.clientX-b.left)/b.width*2-1)*V.asp/V.f,y=(1-(e.clientY-b.top)/b.height*2)/V.f;return{V,o:V.eye,d:add(add(V.back.map(v=>-v),V.r,x),V.u,y)}}
+function hit(R,p,n){const k=dot(R.d,n);if(Math.abs(k)<1e-4)return null;const t=dot(add(p,R.o,-1),n)/k;return t>0?{t,p:add(R.o,R.d,t)}:null}
+function pick(R){let best=-1,bt=1e9;screens.forEach((s,i)=>{if(!clips[s.clip])return;const A=axes(s),h=hit(R,[s.x,s.y,s.z],A.n);if(!h||h.t>=bt)return;const v=add(h.p,[s.x,s.y,s.z],-1);if(Math.abs(dot(v,A.r))<=s.w/2&&Math.abs(dot(v,A.u))<=heightOf(s)/2){best=i;bt=h.t}});return best}
+function snap(s){
+  if(s.yaw||s.pitch)return;const lim=.2;
+  for(const[k,size]of[['x',o=>o.w],['y',heightOf]]){let best=lim,to=null;const a=size(s)/2;
+    for(const o of screens){if(o===s||o.yaw||o.pitch||Math.abs(o.z-s.z)>.3)continue;const b=size(o)/2;
+      for(const v of[o[k]-b-a,o[k]+b+a,o[k]-b+a,o[k]+b-a]){const d=Math.abs(v-s[k]);if(d<best){best=d;to=v}}}
+    if(to!==null)s[k]=to}
+}
+cv.oncontextmenu=e=>e.preventDefault();
+cv.onpointerdown=e=>{
+  document.activeElement.blur();cv.setPointerCapture(e.pointerId);const R=ray(e),i=e.button===0?pick(R):-1;
+  drag={mode:e.button===2||e.button===1?'pan':i>=0?'move':'orbit',x:e.clientX,y:e.clientY};
+  if(e.button===0){selected=i;panel()}
+  if(i>=0){const s=screens[i],n=e.shiftKey||cam.pitch>60?[0,1,0]:[0,0,1],h=hit(R,[s.x,s.y,s.z],n);drag.s=s;drag.n=n;drag.depth=e.shiftKey;drag.from={x:s.x,y:s.y,z:s.z};drag.h=h}
+};
+cv.onpointermove=e=>{
+  if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+  if(drag.mode==='move'){
+    const s=drag.s;
+    if(drag.depth)s.z=drag.from.z+dy*cam.dist*.002;
+    else{const h=drag.h&&hit(ray(e),[drag.from.x,drag.from.y,drag.from.z],drag.n);if(!h)return;const d=add(h.p,drag.h.p,-1);s.x=drag.from.x+d[0];s.y=drag.from.y+d[1];s.z=drag.from.z+d[2];if(!e.altKey)snap(s)}
+    panel();return;
+  }
+  drag.x=e.clientX;drag.y=e.clientY;
+  if(drag.mode==='orbit'){cam.yaw-=dx*.3;cam.pitch=Math.max(-10,Math.min(89,cam.pitch+dy*.3))}
+  else{const V=view(),k=cam.dist*2/V.f/cv.clientHeight;cam.t=add(add(cam.t,V.r,-dx*k),V.u,dy*k)}
+};
+cv.onpointerup=cv.onpointercancel=()=>{if(drag&&drag.mode==='move')changed();drag=null};
+cv.addEventListener('wheel',e=>{e.preventDefault();cam.dist=Math.max(1,Math.min(200,cam.dist*Math.exp(e.deltaY*.001)))},{passive:false});
+document.querySelectorAll('[data-layout]').forEach(b=>b.onclick=()=>layout(b.dataset.layout));
+document.querySelectorAll('[data-cam]').forEach(b=>b.onclick=()=>camera(b.dataset.cam));
+document.querySelectorAll('[data-k]').forEach(e=>e.oninput=()=>{const v=e.valueAsNumber,s=screens[selected];if(!s||!Number.isFinite(v)||e.dataset.k==='w'&&v<=0)return;s[e.dataset.k]=v;changed()});
+$('clipsel').onchange=e=>{const s=screens[selected],v=+e.target.value,o=screens.find(x=>x.clip===v);if(o)o.clip=s.clip;s.clip=v;changed()};
+$('files').onchange=e=>{openFiles(e.target.files);};
+addEventListener('dragover',e=>e.preventDefault());
+addEventListener('drop',e=>{e.preventDefault();if(e.dataTransfer.files.length)openFiles(e.dataTransfer.files)});
+$('play').onclick=()=>play(!playing);$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
+$('seek').oninput=e=>go(+e.target.value);
+$('stride').onchange=e=>{stride=+e.target.value};
+$('save').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data(),null,2)],{type:'application/json'}));a.download='stage.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+$('load').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(f)try{apply(JSON.parse(await f.text()));$('msg').textContent=''}catch(x){$('msg').textContent='無法載入舞台檔：'+(x instanceof SyntaxError?'格式錯誤':x.message)}};
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
+document.onfullscreenchange=()=>document.body.classList.toggle('full',!!document.fullscreenElement);
+addEventListener('keydown',e=>{
+  if(e.target.matches('input:not([type=range]):not([type=checkbox]),select'))return;
+  if(e.code==='Space'){e.preventDefault();if(!e.repeat)play(!playing)}
+  else if(e.code==='ArrowLeft'||e.code==='ArrowRight'){e.preventDefault();step((e.code==='ArrowLeft'?-1:1)*(e.shiftKey?10:1))}
+});
+addEventListener('keyup',e=>{if(e.code==='Space'&&e.target.matches('button'))e.preventDefault()});
+if(gl)requestAnimationFrame(t=>{last=t;tick(t)});
+</script>
+</html>
