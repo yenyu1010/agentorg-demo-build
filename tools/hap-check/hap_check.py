@@ -495,7 +495,7 @@ def main():
     ap = argparse.ArgumentParser(description="多螢幕 HAP 影片檢查工具")
     ap.add_argument("inputs", nargs="+", help="影片資料夾，或多個影片檔")
     ap.add_argument("-o", "--out", help="輸出資料夾（預設：影片旁的 hap_check_result）")
-    ap.add_argument("--expect", type=int, default=8, help="應有的影片數量（預設 8）")
+    ap.add_argument("--expect", type=int, help="應有的影片數量（預設不檢查）")
     ap.add_argument("--cols", type=int, default=4, help="預覽每列幾個螢幕（預設 4）")
     ap.add_argument("--tile", type=int, default=480, help="每個螢幕的預覽寬度（預設 480）")
     ap.add_argument("--black-level", type=int, default=20, help="亮度多少以下算黑，0-255（預設 20）")
@@ -535,7 +535,7 @@ def main():
     write_report(clips, shots, out / "report.html", preview)
 
     print()
-    wrong_count = len(clips) != a.expect
+    wrong_count = a.expect is not None and len(clips) != a.expect
     if wrong_count:
         print(f"[{ERROR}] 找到 {len(clips)} 支影片，應有 {a.expect} 支")
     for c in clips:
