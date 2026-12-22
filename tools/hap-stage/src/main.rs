@@ -220,9 +220,9 @@ impl App {
         egui::CollapsingHeader::new(RichText::new("升降台高度").strong()).default_open(true).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("全部降平").clicked() { self.lifts.fill(0.) }
-                if ui.button("露出立面").on_hover_text("中央最高、往外遞減，A／B／C 立面都看得到").clicked() {
+                if ui.button("露出立面").on_hover_text("中央最高、往外遞減，A／B／C 與梯立面都看得到").clicked() {
                     for (l, h) in self.stage.lifts.iter().zip(&mut self.lifts) {
-                        *h = match l.group.as_str() { "A" => 2., "B" => 1.3, "C" => 0.8, _ => 0. };
+                        *h = match l.group.as_str() { "A" => 2., "B" => 1.3, "C" => 0.8, "梯" => match l.name.trim_start_matches('梯').parse::<u8>() { Ok(n @ 1..=5) => n as f32 * 0.4, _ => 0. }, _ => 0. };
                     }
                 }
                 if ui.button("全部升 2 米").clicked() { for (l, h) in self.stage.lifts.iter().zip(&mut self.lifts) { *h = l.max.min(2.) } }
@@ -556,7 +556,7 @@ impl eframe::App for App {
             ui.selectable_value(&mut self.flat, false, "舞台");
             ui.selectable_value(&mut self.flat, true, "平面");
             ui.separator();
-            for (t, c) in [("正面", FRONT), ("斜側", Camera { yaw: 38., pitch: 24., dist: 78., ..FRONT }), ("側面", Camera { yaw: 85., pitch: 8., dist: 90., ..FRONT }), ("俯視", Camera { yaw: 0., pitch: 89., dist: 100., ..FRONT }), ("中央舞台", Camera { yaw: 25., pitch: 30., dist: 45., at: [0., 2., 0.] })] {
+            for (t, c) in [("正面", FRONT), ("斜側", Camera { yaw: 38., pitch: 24., dist: 78., ..FRONT }), ("側面", Camera { yaw: 85., pitch: 8., dist: 90., ..FRONT }), ("俯視", Camera { yaw: 0., pitch: 89., dist: 100., ..FRONT }), ("中央舞台", Camera { yaw: 25., pitch: 30., dist: 45., at: [0., 2., 0.] }), ("階梯", Camera { yaw: 40., pitch: 22., dist: 32., at: [0., 3.5, -13.] })] {
                 if ui.button(t).clicked() { self.cam = c; self.flat = false }
             }
             ui.separator();
