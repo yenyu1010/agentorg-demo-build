@@ -103,7 +103,7 @@ void main(){
   o=vec4(mix(c,tint,mixk),1);
 }";
 
-struct Texture { id: glow::Texture, kind: Tex, size: (u32, u32) }
+struct Texture { id: glow::Texture, kind: Tex, size: (u32, u32), crop: (f32, f32) }
 struct Mesh { vao: glow::VertexArray, buf: glow::Buffer, n: i32 }
 
 pub struct Renderer {
@@ -113,6 +113,7 @@ pub struct Renderer {
     grid: Mesh,
     tex: Vec<Vec<Texture>>,
     pub error: Option<String>,
+    pub upload_ms: f32, // 最近一次換格的上傳時間
 }
 
 fn mesh(gl: &glow::Context, v: &[f32]) -> Mesh {
@@ -131,7 +132,7 @@ fn mesh(gl: &glow::Context, v: &[f32]) -> Mesh {
     }
 }
 
-pub struct Item { pub on: bool, pub alert: bool, pub size: (u32, u32) }
+pub struct Item { pub on: bool, pub alert: bool }
 pub struct Scene { pub vp: M4, pub flat: bool, pub items: Vec<Item>, pub uploads: Vec<(usize, Arc<Picture>)>, pub clear: Vec<usize> }
 
 impl Renderer {
@@ -155,7 +156,7 @@ impl Renderer {
                 let k = i as f32 * 5.;
                 for p in [[k, -60.], [k, 60.], [-60., k], [60., k]] { g.extend([p[0], 0., p[1], 0., 0.]) }
             }
-            Ok(Renderer { prog, solid: vec![], flat: vec![], grid: mesh(gl, &g), tex: vec![], error: None })
+            Ok(Renderer { prog, solid: vec![], flat: vec![], grid: mesh(gl, &g), tex: vec![], error: None, upload_ms: 0. })
         }
     }
 
@@ -176,10 +177,11 @@ impl Renderer {
         for t in self.tex[i].drain(..) { unsafe { gl.delete_texture(t.id) } }
     }
 
-    fn upload(&mut self, gl: &glow::Context, i: usize, size: (u32, u32), pic: &Picture) {
-        let (w, h) = (size.0.next_multiple_of(4), size.1.next_multiple_of(4));
+    fn upload(&mut self, gl: &glow::Context, i: usize, pic: &Picture) {
+        let (w, h) = pic.size;
         let same = self.tex[i].len() == pic.planes.len() && self.tex[i].iter().zip(&pic.planes).all(|(t, p)| t.kind == p.0 && t.size == (w, h));
         if !same { self.clear(gl, i) }
+        for t in &mut self.tex[i] { t.crop = pic.crop }
         for (k, (kind, data)) in pic.planes.iter().enumerate() {
             let fmt = match kind {
                 Tex::Dxt1 => glow::COMPRESSED_RGB_S3TC_DXT1_EXT,
@@ -195,7 +197,7 @@ impl Renderer {
                         gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
                     }
                     gl.compressed_tex_image_2d(glow::TEXTURE_2D, 0, fmt as i32, w as i32, h as i32, 0, data.len() as i32, data);
-                    self.tex[i].push(Texture { id, kind: *kind, size: (w, h) });
+                    self.tex[i].push(Texture { id, kind: *kind, size: (w, h), crop: pic.crop });
                 } else {
                     gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[i][k].id));
                     gl.compressed_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, fmt, glow::CompressedPixelUnpackData::Slice(data));
@@ -210,8 +212,10 @@ impl Renderer {
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
             for &i in &s.clear { self.clear(gl, i) }
             while gl.get_error() != glow::NO_ERROR {}
-            for (i, p) in &s.uploads { self.upload(gl, *i, s.items[*i].size, p) }
+            let t = std::time::Instant::now();
+            for (i, p) in &s.uploads { self.upload(gl, *i, p) }
             if !s.uploads.is_empty() {
+                self.upload_ms = t.elapsed().as_secs_f32() * 1000.;
                 let e = gl.get_error();
                 self.error = (e != glow::NO_ERROR).then(|| format!("顯示卡無法載入影像（錯誤 {e:#x}），可能是顯示記憶體不足"));
             }
@@ -244,8 +248,8 @@ impl Renderer {
                     match t[0].kind { Tex::YCoCg => 3, Tex::Alpha => 5, _ => 1 }
                 };
                 gl.uniform_1_i32(mode.as_ref(), id);
-                let (w, h) = it.size;
-                gl.uniform_2_f32(crop.as_ref(), w as f32 / w.next_multiple_of(4).max(1) as f32, h as f32 / h.next_multiple_of(4).max(1) as f32);
+                let k = t.first().map_or((1., 1.), |t| t.crop);
+                gl.uniform_2_f32(crop.as_ref(), k.0, k.1);
                 gl.uniform_1_f32(mixk.as_ref(), if it.alert { 0.45 } else { 0. });
                 for (k, t) in t.iter().enumerate() {
                     gl.active_texture(glow::TEXTURE0 + k as u32);

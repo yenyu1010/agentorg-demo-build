@@ -14,9 +14,13 @@ fn stereo(v: &[f32], ch: usize, out: &mut Vec<[i16; 2]>) {
     out.extend(v.chunks_exact(ch).map(|f| [q(f[0]), q(f[(ch > 1) as usize])]));
 }
 
-pub fn load(c: &Clip) -> Res<Track> {
+pub fn load(c: &Clip) -> Res<Track> { decode(c, usize::MAX) }
+
+/// `limit`：最多讀幾段（平均分布），用於抽查
+fn decode(c: &Clip, limit: usize) -> Res<Track> {
+    let file = std::fs::File::open(&c.path).map_err(|e| format!("聲音讀取失敗：{e}"))?;
     let a = c.audio.as_ref().ok_or("沒有聲音軌")?;
-    let (mut data, mut buf, mut f) = (vec![], vec![], vec![]);
+    let (mut data, mut buf, mut f) = (vec![], Vec::<u8>::new(), vec![]);
     let mut aac = match &a.sound {
         Sound::Other(x) => return Err(format!("不支援的聲音格式 {x}")),
         Sound::Pcm(_) => None,
@@ -26,9 +30,22 @@ pub fn load(c: &Clip) -> Res<Track> {
             Some(symphonia_codec_aac::AacDecoder::try_new(&p, &DecoderOptions::default()).map_err(|e| format!("聲音無法解碼：{e}"))?)
         }
     };
-    for &(off, n) in &a.parts {
-        buf.resize(n as usize, 0);
-        read_at(&c.file, &mut buf, off).map_err(|e| format!("聲音讀取失敗：{e}"))?;
+    let len = file.metadata().map_or(0, |m| m.len());
+    let step = if limit == usize::MAX { 1 } else { a.parts.len().div_ceil(limit).max(1) };
+    let parts: Vec<_> = a.parts.iter().step_by(step).copied().collect();
+    let (mut win, mut at) = (Vec::<u8>::new(), 0u64);
+    for (i, &(off, n)) in parts.iter().enumerate() {
+        if off < at || off + n as u64 > at + win.len() as u64 {
+            // 後面幾段很近時一次讀一大塊，避免數千次零碎讀取
+            const BIG: u64 = 4 << 20;
+            let near = parts.get(i + 4).is_some_and(|p| p.0 > off && p.0 - off < BIG);
+            let size = if near { BIG.max(n as u64).min(len.saturating_sub(off)).max(n as u64) } else { n as u64 };
+            win.resize(size as usize, 0);
+            at = off;
+            read_at(&file, &mut win, off).map_err(|e| format!("聲音讀取失敗：{e}"))?;
+        }
+        buf.clear();
+        buf.extend_from_slice(&win[(off - at) as usize..][..n as usize]);
         match (&a.sound, &mut aac) {
             (Sound::Pcm(k), _) => {
                 f.clear();
@@ -56,13 +73,14 @@ pub fn load(c: &Clip) -> Res<Track> {
             _ => unreachable!(),
         }
     }
-    data.drain(..a.skip.min(data.len()));
+    if step == 1 { data.drain(..a.skip.min(data.len())); }
     Ok(Track { data, rate: a.rate })
 }
 
 /// 最大音量（0-1），用來找出「有聲音軌但其實沒聲音」
-pub fn peak(t: &Track) -> f32 {
-    t.data.iter().flatten().map(|x| x.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.
+pub fn sample_peak(c: &Clip) -> Option<f32> {
+    let t = decode(c, 200).ok()?;
+    Some(t.data.iter().flatten().map(|x| x.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.)
 }
 
 struct Mix { track: Option<Arc<Track>>, pos: f64, on: bool, volume: f32, delay: f64 }

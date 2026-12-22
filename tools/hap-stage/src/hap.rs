@@ -200,6 +200,11 @@ impl Clip {
         self.frames.len()
     }
 
+    /// 影像資料總量
+    pub fn bytes(&self) -> u64 {
+        self.samples.iter().map(|s| s.1 as u64).sum()
+    }
+
     /// 時間軸上沒有影像的格數
     pub fn missing(&self) -> usize {
         self.frames.iter().filter(|&&s| s == MISSING).count()
@@ -390,8 +395,8 @@ pub fn darkness(planes: &[(Tex, Vec<u8>)], level: u8) -> Option<(f32, f32)> {
     // BC4 區塊：a0<=a1 時調色盤另含固定的 0 與 255
     let peak_bc4 = |b: &[u8]| {
         if b[0] > b[1] { return b[0] as u32 }
-        let bits = b[2..8].iter().rev().fold(0u64, |a, &x| a << 8 | x as u64);
-        if (0..16).any(|i| bits >> (i * 3) & 7 == 7) { 255 } else { b[1] as u32 }
+        let bits = u64::from_le_bytes(b[..8].try_into().unwrap()) >> 16;
+        if bits & bits >> 1 & bits >> 2 & 0x2492_4924_9249 != 0 { 255 } else { b[1] as u32 }
     };
     let step = if *tex == Tex::Dxt1 || *tex == Tex::Alpha { 8 } else { 16 };
     let (mut black, mut sum, n) = (0u32, 0u64, data.len() / step);

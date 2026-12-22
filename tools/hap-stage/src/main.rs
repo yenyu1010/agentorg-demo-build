@@ -2,6 +2,7 @@
 mod check;
 mod hap;
 mod player;
+mod proxy;
 mod sound;
 mod stage;
 mod view;
@@ -101,7 +102,12 @@ struct App {
     flat: bool,
     labels: bool,
     message: String,
-    meter: (f64, usize, f64), // 起始時間、已播格數、速度
+    meter: (f64, usize, f64), // 起始時間、已顯示格數、每秒格數
+    load: [f64; 4], // 硬碟 MB/s、每格讀取/解壓/上傳毫秒
+    cache: PathBuf,
+    cache_size: u64,
+    linked: usize, // 檢查中已接上幾支順播檔
+    began: std::time::Instant,
     last_shown: Option<usize>,
     jumped: bool, // 剛按播放或跳到別處，聲音要重新對位
     speaker: Result<sound::Speaker, String>,
@@ -119,7 +125,8 @@ impl App {
         fonts(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let (stage, message) = default_stage();
-        let mut a = App { stage, stage_new: true, files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), cam: FRONT, flat: false, labels: true, message, meter: (0., 0, 0.), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
+        let mut a = App { stage, stage_new: true, files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), cam: FRONT, flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
+        a.cache_size = proxy::usage(&a.cache, false);
         a.song.assign = vec![None; a.stage.screens.len()];
         a.slot_of = vec![None; a.stage.screens.len()];
         if !args.is_empty() { a.open(&args, &cc.egui_ctx) }
@@ -148,8 +155,8 @@ impl App {
     fn load_song(&mut self, ctx: &egui::Context) {
         let files: Vec<PathBuf> = self.files.iter().filter(|f| song_of(f) == self.song_id).cloned().collect();
         self.song = Song::open(&self.stage, &files);
-        // 每支都帶同一首音樂，預設聽第一個有聲音的螢幕
-        let first = self.song.assign.iter().flatten().copied().find(|&i| self.song.clips[i].audio.is_some());
+        // 每支都帶同一首音樂，預設從最小的檔案讀，載入最快
+        let first = self.song.assign.iter().flatten().copied().filter(|&i| self.song.clips[i].audio.is_some()).min_by_key(|&i| self.song.clips[i].bytes());
         self.pick_music(first, ctx);
         self.rebuild(ctx);
     }
@@ -181,6 +188,41 @@ impl App {
             self.player = Some(p);
         }
         self.last_shown = None;
+        self.link();
+    }
+
+    /// 接上已經做好的順播檔
+    fn link(&mut self) {
+        if let Some(p) = self.player.as_mut() {
+            for i in 0..p.slots.len() {
+                if p.slots[i].proxy.is_none() { let x = proxy::load(&self.cache, &p.slots[i].clip); p.set_proxy(i, x.map(Arc::new)) }
+            }
+        }
+        self.cache_size = proxy::usage(&self.cache, false);
+    }
+
+    fn cache_ui(&mut self, ui: &mut egui::Ui) {
+        let busy = self.check.as_ref().is_some_and(|c| c.result.lock().unwrap().is_none());
+        egui::CollapsingHeader::new(format!("順播檔　{:.1} GB", self.cache_size as f64 / 1e9)).show(ui, |ui| {
+            ui.weak("檢查時產生的小尺寸影片，只用於播放。原始檔不會更動。");
+            ui.weak(self.cache.display().to_string());
+            ui.add_enabled_ui(!busy, |ui| ui.horizontal(|ui| {
+                if ui.button("換位置").on_hover_text("建議選空間足夠的 SSD").clicked() {
+                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                        self.cache = d.join("hap-stage-cache");
+                        let note = cache_note();
+                        if let Some(d) = note.parent() { let _ = std::fs::create_dir_all(d); }
+                        if let Err(e) = std::fs::write(note, self.cache.to_string_lossy().as_bytes()) { self.message = format!("無法記住位置：{e}") }
+                        self.rebuild(ui.ctx());
+                    }
+                }
+                if ui.button("全部刪除").clicked() {
+                    self.player = None; // 先關閉使用中的檔案
+                    proxy::usage(&self.cache, true);
+                    self.rebuild(ui.ctx());
+                }
+            }));
+        });
     }
 
     fn side(&mut self, ui: &mut egui::Ui) {
@@ -208,6 +250,10 @@ impl App {
         for e in &self.song.errors { ui.colored_label(AMBER, e); }
         ui.separator();
         self.check_ui(ui);
+        // 每完成一支就接上，不必等全部檢查完
+        let done = self.check.as_ref().map_or(0, |c| c.clips.load(Relaxed));
+        if done != self.linked { self.linked = done; if done > 0 { self.link() } }
+        self.cache_ui(ui);
         ui.separator();
         let have = self.song.assign.iter().flatten().count();
         ui.label(RichText::new(format!("螢幕　{have} / {} 有檔案", self.stage.screens.len())).strong());
@@ -263,10 +309,14 @@ impl App {
         let mut jump = None;
         match &self.check {
             None => {
-                if ui.button(RichText::new("檢查整首").strong()).on_hover_text("逐格檢查缺格、黑畫面、重複格").clicked() {
+                let lack = p.slots.iter().filter(|s| s.proxy.is_none()).count();
+                if lack > 0 { ui.colored_label(AMBER, format!("{lack} 支還沒有順播檔，直接播放原始檔可能會卡")); }
+                if ui.button(RichText::new(if lack > 0 { "檢查整首＋產生順播檔" } else { "檢查整首" }).strong()).on_hover_text("逐格檢查缺格、黑畫面、重複格，同時產生播放用的小檔").clicked() {
+                    self.began = std::time::Instant::now();
+                    self.linked = 0;
                     p.play(false);
                     let c = ui.ctx().clone();
-                    self.check = Some(check::start(p.slots.iter().map(|s| s.clip.clone()).collect(), threads(), move || c.request_repaint()));
+                    self.check = Some(check::start(p.slots.iter().map(|s| s.clip.clone()).collect(), Some(self.cache.clone()), threads(), move || c.request_repaint()));
                 }
             }
             Some(c) => {
@@ -274,10 +324,14 @@ impl App {
                 match done.as_ref() {
                     None => {
                         let (d, t) = (c.done.load(Relaxed), c.total.load(Relaxed).max(1));
-                        ui.add(egui::ProgressBar::new(d as f32 / t as f32).text(format!("檢查中 {}%", d * 100 / t)));
+                        ui.add(egui::ProgressBar::new(d as f32 / t as f32).text(format!("檢查中 {}%", (d as f64 * 100. / t as f64) as u32)));
+                        let s = self.began.elapsed().as_secs_f64();
+                        if s > 2. && d > 0 { let v = d as f64 / s; ui.weak(format!("{:.0} MB/s，還要約 {} 分鐘", v / 1e6, ((t - d.min(t)) as f64 / v / 60.).ceil())); }
                         if ui.button("停止").clicked() { c.stop.store(true, Relaxed); jump = Some(None) }
                     }
                     Some(list) => {
+                        let note = c.note.lock().unwrap();
+                        if !note.is_empty() { ui.colored_label(AMBER, note.as_str()); }
                         let bad = list.iter().filter(|i| i.error).count();
                         ui.horizontal(|ui| {
                             if list.is_empty() { ui.colored_label(GREEN, "檢查完成，沒有發現問題"); }
@@ -325,6 +379,12 @@ impl App {
             if pick != self.listen { self.pick_music(pick, &ctx) }
         }); }
         let Some(p) = self.player.as_mut() else { return };
+        if p.playing {
+            let [mb, r, d, u] = self.load;
+            let small = p.slots.iter().filter(|s| s.visible && s.proxy.is_some()).count();
+            let all = p.slots.iter().filter(|s| s.visible).count();
+            ui.weak(format!("順播檔 {small}/{all}　硬碟 {mb:.0} MB/s（全速需要 {:.0}）　平均每支每格：讀取 {r:.1} ms、解壓 {d:.1} ms　上傳顯示卡 {u:.1} ms", p.need() / 1e6));
+        }
         ui.horizontal(|ui| {
             if ui.button(if p.playing { "暫停" } else { "播放" }).clicked() { let on = !p.playing; p.play(on) }
             for (t, d) in [("上一格", -1isize), ("下一格", 1)] {
@@ -336,7 +396,7 @@ impl App {
             if ui.checkbox(&mut half, "每 2 格播 1 格").on_hover_text("電腦跑不動時使用").changed() { p.stride = if half { 2 } else { 1 } }
             if p.playing && self.meter.2 > 0. {
                 let v = self.meter.2;
-                ui.colored_label(if v < 0.95 { AMBER } else { GREEN }, format!("速度 {:.0}%", v * 100.));
+                ui.colored_label(if v < 0.95 * p.fps / p.stride as f64 { AMBER } else { GREEN }, format!("{v:.0} fps"));
             }
             if p.skipped > 0 { ui.colored_label(AMBER, format!("播放掉 {} 格", p.skipped)).on_hover_text("這台電腦播放時來不及顯示的格數，不是影片檔的問題"); }
             let mut t = p.target;
@@ -377,8 +437,8 @@ impl App {
         let vp = if self.flat { view::flat_matrix(size, aspect) } else { self.cam.matrix(aspect) };
         let state = |k: usize| self.slot_of[k].and_then(|i| self.player.as_ref().map(|p| (&p.slots[i], p.slots[i].state)));
         let items = (0..self.stage.screens.len()).map(|k| match state(k) {
-            Some((s, st)) => Item { on: s.visible && st != "已結束", alert: s.visible && !st.is_empty(), size: (s.clip.width, s.clip.height) },
-            None => Item { on: false, alert: false, size: (4, 4) },
+            Some((s, st)) => Item { on: s.visible && st != "已結束", alert: s.visible && !st.is_empty() },
+            None => Item { on: false, alert: false },
         }).collect();
         let screen_of = |slot: usize| self.slot_of.iter().position(|s| *s == Some(slot));
         let scene = Mutex::new(Scene { vp, flat: self.flat, items, uploads: uploads.into_iter().filter_map(|(i, p)| Some((screen_of(i)?, p))).collect(), clear: std::mem::take(&mut self.clear) });
@@ -462,21 +522,25 @@ impl eframe::App for App {
             }
             let voice = self.speaker.as_ref().ok().filter(|_| self.music.is_some());
             // 使用者拖曳或逐格後（時間差大），先把聲音移到同一位置
-            if let Some(s) = voice { if !p.playing || self.jumped { s.seek(p.clock()); s.run(p.playing) } }
+            if let Some(s) = voice { if !p.playing || self.jumped { s.seek(p.clock()); s.run(p.playing && !p.preroll) } }
             let was = p.clock();
             up = p.tick(dt, voice.and_then(|s| if p.playing && !self.jumped { s.position() } else { None }));
             self.jumped = false;
             if let Some(s) = voice {
-                s.run(p.playing && !p.stalled);
+                s.run(p.playing && !p.preroll);
                 if p.clock() < was - 0.5 { s.seek(p.clock()) } // 播完從頭循環
             }
             if p.playing {
-                if let (Some(a), Some(b)) = (self.last_shown, p.shown) { if b > a { self.meter.1 += b - a } }
+                if let (Some(a), Some(b)) = (self.last_shown, p.shown) { if b != a { self.meter.1 += 1 } }
                 if now - self.meter.0 > 1. {
-                    self.meter = (now, 0, if self.meter.0 > 0. { self.meter.1 as f64 / p.fps / (now - self.meter.0) } else { 0. });
+                    self.meter = (now, 0, if self.meter.0 > 0. { self.meter.1 as f64 / (now - self.meter.0) } else { 0. });
+                    let l = [&p.load.bytes, &p.load.read_us, &p.load.decode_us, &p.load.jobs].map(|x| x.swap(0, Relaxed) as f64);
+                    let up = self.renderer.lock().unwrap().as_ref().and_then(|r| r.as_ref().ok()).map_or(0., |r| r.upload_ms as f64);
+                    self.load = [l[0] / 1e6, l[1] / l[3].max(1.) / 1000., l[2] / l[3].max(1.) / 1000., up];
                 }
                 ctx.request_repaint();
             } else { self.meter = (now, 0, 0.) }
+            if p.settling() { ctx.request_repaint_after(std::time::Duration::from_millis(50)) }
             self.last_shown = p.shown;
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.canvas(ui, up));
@@ -491,6 +555,13 @@ fn fonts(ctx: &egui::Context) {
         for v in f.families.values_mut() { v.push("cjk".into()) }
         ctx.set_fonts(f);
     }
+}
+
+fn cache_note() -> PathBuf { proxy::default_dir().join("location.txt") }
+
+/// HAP_STAGE_CACHE > 使用者選過的位置 > 預設
+fn cache_dir() -> PathBuf {
+    std::env::var_os("HAP_STAGE_CACHE").map(PathBuf::from).or_else(|| std::fs::read_to_string(cache_note()).ok().map(PathBuf::from)).unwrap_or_else(proxy::default_dir)
 }
 
 fn default_stage() -> (Stage, String) {
@@ -519,6 +590,8 @@ fn headless(mode: &str, paths: &[PathBuf]) -> i32 {
     let t = std::time::Instant::now();
     if mode == "--bench" {
         let mut p = Player::new(clips, stage.fps, threads(), Arc::new(|| {}));
+        for i in 0..p.slots.len() { let x = proxy::load(&cache_dir(), &p.slots[i].clip); p.set_proxy(i, x.map(Arc::new)) }
+        println!("順播檔 {}/{}", p.slots.iter().filter(|s| s.proxy.is_some()).count(), p.slots.len());
         p.playing = true;
         let (mut n, mut bytes) = (0, 0);
         let mut last = std::time::Instant::now();
@@ -533,12 +606,14 @@ fn headless(mode: &str, paths: &[PathBuf]) -> i32 {
         println!("{:.1} fps（需要 {}），{:.2} GB/s", n as f64 / s, stage.fps, bytes as f64 / s / 1e9);
         return 0;
     }
-    let c = check::start(clips.clone(), threads(), || {});
+    let c = check::start(clips.clone(), Some(cache_dir()), threads(), || {});
     while c.result.lock().unwrap().is_none() { std::thread::sleep(std::time::Duration::from_millis(20)) }
     let g = c.result.lock().unwrap();
     for i in g.as_ref().unwrap() {
         println!("[{}] {} {} {}-{} {} {}", if i.error { "錯誤" } else { "需確認" }, stage.screens[ids[i.clip].0].id, i.kind, i.start, i.end, timecode(i.start, clips[i.clip].fps), i.note);
     }
+    let note = c.note.lock().unwrap();
+    if !note.is_empty() { println!("! {note}") }
     println!("{:.1} 秒", t.elapsed().as_secs_f64());
     g.as_ref().unwrap().iter().any(|i| i.error) as i32
 }
