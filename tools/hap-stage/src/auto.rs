@@ -4,6 +4,7 @@
 //! 2. 在 input 裡找出每張 output 的位置與方向
 //! 3. 模型零件以「貼圖座標的外形」或「攤平後的外形」比對 output；外形相同的（例如三座橋）用 input 的相對位置分辨
 use crate::hap::Res;
+use crate::manual::Manual;
 use crate::stage::{Piece, Screen, Stage};
 use crate::view::{cross, dot, norm, sub, V3};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,10 +19,10 @@ pub struct Pic {
     pub path: PathBuf,
     pub w: u32,
     pub h: u32,
-    gw: usize,
-    gh: usize,
-    rgba: Vec<u8>,
-    mask: Vec<bool>, // 屬於螢幕的範圍
+    pub gw: usize,
+    pub gh: usize,
+    pub rgba: Vec<u8>,
+    pub mask: Vec<bool>, // 屬於螢幕的範圍
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -44,6 +45,12 @@ impl Pic {
         let mut p = Pic { path: path.into(), w, h, gw: gw as usize, gh: gh as usize, rgba: small, mask: vec![] };
         p.outline();
         Ok(p)
+    }
+
+    /// 切出一塊；r 是格子，real 是實際像素的左、上、寬、高
+    pub fn part(&self, r: [usize; 4], real: [f32; 4]) -> Pic {
+        let rgba = (r[1]..r[1] + r[3]).flat_map(|y| self.rgba[(y * self.gw + r[0]) * 4..(y * self.gw + r[0] + r[2]) * 4].iter().copied()).collect();
+        Pic { path: self.path.clone(), w: real[2].round() as u32, h: real[3].round() as u32, gw: r[2], gh: r[3], rgba, mask: vec![true; r[2] * r[3]] }
     }
 
     /// 透明，或從邊緣連進來的單一灰階底色，都不算螢幕
@@ -112,7 +119,7 @@ impl Pic {
 }
 
 /// 相連的格子分成一塊一塊
-fn blobs(w: usize, h: usize, on: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
+pub fn blobs(w: usize, h: usize, on: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
     let (mut seen, mut out) = (vec![false; w * h], vec![]);
     for s in 0..w * h {
         if seen[s] || !on(s) { continue }
@@ -179,7 +186,7 @@ fn fit(t: &Template, g: &[[f32; 4]], w: usize, h: usize, x: isize, y: isize, flo
 
 /// output 在 input 裡的位置，單位是 output 的像素
 #[derive(Clone, Copy, Debug)]
-pub struct Spot { turn: u8, x: f32, y: f32, w: f32, h: f32, score: f32 }
+pub struct Spot { pub turn: u8, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub score: f32 }
 
 struct Finder<'a> { input: &'a Pic, k: f32 } // k：input 是原尺寸的幾倍
 
@@ -277,7 +284,7 @@ fn input_scale(input: &Pic, outs: &[Pic]) -> Option<f32> {
 }
 
 /// 每張 output 在 input 裡的位置；同一個位置不會給兩張
-fn locate(input: &Pic, outs: &[Pic]) -> (f32, Vec<Option<Spot>>) {
+pub fn locate(input: &Pic, outs: &[Pic]) -> (f32, Vec<Option<Spot>>) {
     let Some(k) = input_scale(input, outs) else { return (1., vec![None; outs.len()]) };
     let f = Finder { input, k };
     let coarse = (input.w.max(input.h) as f32 / k / 260.).max(8.);
@@ -632,7 +639,7 @@ fn split(p: &Piece) -> Vec<Piece> {
 }
 
 /// 讓三角形的正面，是看起來沒有左右顛倒的那一面
-fn face(v: &mut [f32]) {
+pub fn face(v: &mut [f32]) {
     for t in v.chunks_exact_mut(15) {
         if (t[8] - t[3]) * (t[14] - t[4]) - (t[9] - t[4]) * (t[13] - t[3]) > 0. { for k in 0..5 { t.swap(5 + k, 10 + k) } }
     }
@@ -856,12 +863,23 @@ pub fn read(paths: &[PathBuf], step: &dyn Fn(String)) -> Res<(Option<Pic>, Vec<P
     Ok((Some(input), all))
 }
 
-pub fn run(name: &str, fps: f64, pieces: Vec<Piece>, images: &[PathBuf], step: &dyn Fn(String)) -> Res<Outcome> {
+pub fn run(name: &str, fps: f64, pieces: Vec<Piece>, images: &[PathBuf], book: &Manual, step: &dyn Fn(String)) -> Res<Outcome> {
+    let fps = book.fps.unwrap_or(fps);
     let (input, outs) = read(images, step)?;
     if outs.is_empty() { return Err("沒有 output 圖".into()) }
     let (mut input, mut outs) = (input, outs);
     let (mut k, mut spots) = (1., vec![None; outs.len()]);
-    if let Some(i) = &input {
+    // 一張 output 裡塞了好幾面屏時，先切開再找，整張拿去找是找不到的
+    let mut cells = if pieces.is_empty() { vec![] } else { crate::canvas::cells(&outs) };
+    let many = (0..outs.len()).filter(|&i| cells.iter().filter(|c| c.0 == i).count() > 1).count();
+    let mut inside = vec![None; cells.len()];
+    if many * 2 < outs.len().max(1) { cells.clear() }
+    if let Some(i) = input.as_ref().filter(|_| !cells.is_empty()) {
+        step("在 input 裡找每面屏的位置".into());
+        inside = crate::canvas::spots(i, &outs, &cells);
+        if inside.iter().flatten().count() * 2 < cells.len() { cells.clear() }
+    }
+    if let Some(i) = input.as_ref().filter(|_| cells.is_empty()) {
         step("在 input 裡找每張 output 的位置".into());
         (k, spots) = locate(i, &outs);
         // 檔名沒寫 input，裡面又找不到其他圖：它其實是最大的那張 output
@@ -876,6 +894,16 @@ pub fn run(name: &str, fps: f64, pieces: Vec<Piece>, images: &[PathBuf], step: &
         let joined: String = tidy.chars().filter(|c| c.is_alphanumeric()).collect();
         if joined != tidy { aliases.push(joined) }
         stage.screens.push(Screen { id: n.clone(), name: n.clone(), width: o.w, height: o.h, aliases, ..Default::default() });
+    }
+    if !cells.is_empty() {
+        let mut r = crate::canvas::run(stage, pieces, inside, outs, cells, book, step)?;
+        // 說明書寫的整張尺寸和 input 比例不同，代表兩份資料不是同一版
+        if let Some(i) = &input {
+            let shape = |w: u32, h: u32| w as f32 / h as f32;
+            let big: Vec<_> = book.sizes.iter().filter(|s| s.0 as u64 * s.1 as u64 > 2 * 3840 * 2160 && s.0 > 4096).collect();
+            if !big.is_empty() && !big.iter().any(|s| (shape(s.0, s.1) / shape(i.w, i.h) - 1.).abs() < 0.02) { r.note += &format!("。注意：說明書的整張尺寸是 {}，和這張 input 的比例不同，可能不是同一版", big.iter().map(|s| format!("{}×{}", s.0, s.1)).collect::<Vec<_>>().join("、")) }
+        }
+        return Ok(r)
     }
     if pieces.is_empty() { return Ok(flat(stage, &outs, &spots, input.is_some())) }
 
@@ -1016,7 +1044,7 @@ pub fn run(name: &str, fps: f64, pieces: Vec<Piece>, images: &[PathBuf], step: &
 }
 
 /// 參考圖：螢幕以外的部分塗黑
-fn guide(o: Pic) -> (u32, u32, Vec<u8>) {
+pub fn guide(o: Pic) -> (u32, u32, Vec<u8>) {
     let mut d = o.rgba;
     for (p, m) in d.chunks_exact_mut(4).zip(&o.mask) { if !m { p[..3].fill(0) } p[3] = 255 }
     (o.gw as u32, o.gh as u32, d)
@@ -1087,7 +1115,7 @@ mod tests {
             quad([2., 1., 0.], [4., 0., 0.], [0., 0., 3.], "a"), quad([-4., 1., 0.], [4., 0., 0.], [0., 0., 3.], "b"),
             quad([-4., 8., -1.], [10., 0., 0.], [0., -5., 0.], "c"), quad([-4., 1., 3.], [4., 0., 0.], [0., -0.5, 0.], "d"),
         ];
-        let mut r = run("t", 30., pieces, &files, &|_| {}).unwrap();
+        let mut r = run("t", 30., pieces, &files, &Manual::default(), &|_| {}).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let of = |s: &Stage, n: &str| { let k = s.screens.iter().position(|x| x.name == n).unwrap(); s.pieces.iter().filter(|p| p.screen == k as i32).map(|p| p.name.clone()).collect::<Vec<_>>() };
         assert_eq!(r.stage.screens.len(), 4);

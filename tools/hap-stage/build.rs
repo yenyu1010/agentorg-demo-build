@@ -4,6 +4,12 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=models");
+    // 認字模型（models/fetch.sh 下載）；沒有就放空檔，程式照樣能用，只是不認字
+    for f in ["det.onnx", "rec.onnx", "words.txt"] {
+        let to = Path::new(&std::env::var("OUT_DIR").unwrap()).join(f);
+        if std::fs::copy(Path::new("models").join(f), &to).is_err() { println!("cargo:warning=沒有 models/{f}，這個版本不會認字"); std::fs::write(&to, "").unwrap() }
+    }
     if std::env::var("TARGET").map_or(true, |t| !t.ends_with("windows-gnu")) { return }
     let out = std::env::var("OUT_DIR").unwrap();
     for cc in ["x86_64-w64-mingw32-gcc", "gcc"] {

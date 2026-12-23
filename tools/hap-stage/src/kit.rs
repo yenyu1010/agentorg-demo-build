@@ -1,5 +1,6 @@
 //! 後台的「自動設定」：收集模型、input 圖、output 圖，丟到背景比對，完成後開成新場次。
 use crate::auto::{self, Outcome, Sure};
+use crate::manual::{self, Manual};
 use crate::{editor, stage, App, AMBER, BLUE, GREEN, RED};
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ enum Msg { Step(String), Done(Result<Outcome, String>) }
 pub struct Kit {
     pub model: Option<PathBuf>,
     pub images: Vec<PathBuf>,
+    pub papers: Vec<PathBuf>, // PDF 說明書
     job: Option<Receiver<Msg>>,
     step: String,
     error: String,
@@ -23,7 +25,7 @@ pub fn gather(paths: &[PathBuf]) -> Vec<PathBuf> {
     fn walk(p: &Path, deep: u8, out: &mut Vec<PathBuf>) {
         if p.is_dir() {
             if deep > 0 { for e in std::fs::read_dir(p).into_iter().flatten().flatten() { walk(&e.path(), deep - 1, out) } }
-        } else if (auto::is_image(p) || is_model(p)) && !p.file_name().unwrap_or_default().to_string_lossy().starts_with("._") { out.push(p.into()) }
+        } else if (auto::is_image(p) || is_model(p) || manual::is_pdf(p)) && !p.file_name().unwrap_or_default().to_string_lossy().starts_with("._") { out.push(p.into()) }
     }
     let mut v = vec![];
     for p in paths { walk(p, 3, &mut v) }
@@ -31,18 +33,31 @@ pub fn gather(paths: &[PathBuf]) -> Vec<PathBuf> {
     v
 }
 
+/// 讀說明書；讀不到只提醒，不影響其他步驟
+pub fn papers(list: &[PathBuf], warn: &mut dyn FnMut(String)) -> Manual {
+    let mut m = Manual::default();
+    for p in list {
+        match manual::load(p) {
+            Ok(n) => { m.entries.extend(n.entries); m.sizes.extend(n.sizes); m.fps = m.fps.or(n.fps) }
+            Err(e) => warn(e),
+        }
+    }
+    m
+}
+
 impl Kit {
-    pub fn add(&mut self, model: Option<PathBuf>, pics: Vec<PathBuf>) {
+    pub fn add(&mut self, model: Option<PathBuf>, pics: Vec<PathBuf>, papers: Vec<PathBuf>) {
         if self.job.is_some() { return }
         if model.is_some() { self.model = model }
         for p in pics { if !self.images.contains(&p) { self.images.push(p) } }
+        for p in papers { if !self.papers.contains(&p) { self.papers.push(p) } }
         self.error.clear();
     }
 
     pub fn start(&mut self, ctx: &egui::Context) {
         if self.job.is_some() { return }
         let (tx, rx) = channel();
-        let (model, images, ctx) = (self.model.clone(), self.images.clone(), ctx.clone());
+        let (model, images, pdf, ctx) = (self.model.clone(), self.images.clone(), self.papers.clone(), ctx.clone());
         self.job = Some(rx);
         self.error.clear();
         self.step = "讀取中".into();
@@ -50,7 +65,12 @@ impl Kit {
             let say = |s: String| { let _ = tx.send(Msg::Step(s)); ctx.request_repaint() };
             let work = || -> Result<Outcome, String> {
                 let pieces = match &model { Some(m) => { say("讀取模型".into()); stage::import(m)? } None => vec![] };
-                auto::run("新場次", 30., pieces, &images, &say)
+                let mut warn = vec![];
+                if !pdf.is_empty() { say("讀說明書".into()) }
+                let book = papers(&pdf, &mut |e| warn.push(e));
+                let mut o = auto::run("新場次", 30., pieces, &images, &book, &say)?;
+                for w in warn { o.note += &format!("。{w}") }
+                Ok(o)
             };
             // 壞掉的檔案不能讓畫面永遠停在「比對中」
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err("自動設定失敗，請改用手動設定".into()));
@@ -85,7 +105,7 @@ impl App {
     pub fn kit_ui(&mut self, ui: &mut egui::Ui) {
         let dirty = self.editor.as_ref().is_some_and(|e| e.dirty);
         let k = &mut self.kit;
-        let empty = k.model.is_none() && k.images.is_empty();
+        let empty = k.model.is_none() && k.images.is_empty() && k.papers.is_empty();
         let (mut alone, mut start) = (false, false);
         ui.group(|ui| {
             ui.set_width(ui.available_width());
@@ -94,19 +114,20 @@ impl App {
                 ui.horizontal(|ui| { ui.spinner(); ui.label(&k.step); });
                 return;
             }
-            ui.weak("把舞台模型、input 圖、全部 output 圖一起拖進視窗，會自動建好螢幕並對好位置。");
+            ui.weak("把舞台模型、input 圖、全部 output 圖一起拖進視窗，會自動建好螢幕並對好位置。有 PDF 說明書也一起丟。");
             if !empty {
                 let name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 match &k.model { Some(m) => ui.colored_label(GREEN, format!("模型　{}", name(m))), None => ui.colored_label(AMBER, "模型　還沒有（FBX 或 OBJ）") };
-                match k.images.len() { 0 => ui.colored_label(AMBER, "圖片　還沒有（input 1 張、output 每面螢幕 1 張）"), n => ui.colored_label(GREEN, format!("圖片　{n} 張（最大的，或檔名有 input 的，會當成 input）")).on_hover_text(k.images.iter().map(name).collect::<Vec<_>>().join("\n")) };
+                match k.images.len() { 0 => ui.colored_label(AMBER, "圖片　還沒有（input 1 張、全部 output）"), n => ui.colored_label(GREEN, format!("圖片　{n} 張（最大的，或檔名有 input 的，會當成 input）")).on_hover_text(k.images.iter().map(name).collect::<Vec<_>>().join("\n")) };
+                if k.papers.is_empty() { ui.weak("說明書　沒有也可以（PDF）"); } else { ui.colored_label(GREEN, format!("說明書　{}", k.papers.iter().map(name).collect::<Vec<_>>().join("、"))); }
             }
             if !k.error.is_empty() { ui.colored_label(RED, &k.error); }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("選檔案…").clicked() {
-                    let mut all: Vec<&str> = vec!["fbx", "obj", "FBX", "OBJ"];
+                    let mut all: Vec<&str> = vec!["fbx", "obj", "pdf", "FBX", "OBJ", "PDF"];
                     all.extend(auto::IMAGES);
-                    if let Some(f) = rfd::FileDialog::new().add_filter("模型與圖片", &all).pick_files() {
-                        k.add(f.iter().find(|p| is_model(p)).cloned(), f.into_iter().filter(|p| auto::is_image(p)).collect());
+                    if let Some(f) = rfd::FileDialog::new().add_filter("模型、圖片、說明書", &all).pick_files() {
+                        k.add(f.iter().find(|p| is_model(p)).cloned(), f.iter().filter(|p| auto::is_image(p)).cloned().collect(), f.into_iter().filter(|p| manual::is_pdf(p)).collect());
                     }
                 }
                 start = ui.add_enabled(!k.images.is_empty(), egui::Button::new(RichText::new("開始").strong())).clicked();

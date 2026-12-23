@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod check;
+mod ai;
 mod auto;
+mod canvas;
+mod manual;
 mod dxv;
 mod editor;
 mod export;
@@ -170,14 +173,15 @@ impl App {
         let files = movs(paths);
         let kit = kit::gather(paths);
         // 影片資料夾裡夾帶的縮圖或模型不算；直接拖模型、圖片，或資料夾裡沒有影片才算
-        let direct = paths.iter().any(|p| !p.is_dir() && (auto::is_image(p) || kit::is_model(p)));
+        let direct = paths.iter().any(|p| !p.is_dir() && (auto::is_image(p) || kit::is_model(p) || manual::is_pdf(p)));
         if !kit.is_empty() && (direct || files.is_empty()) {
             self.editing = true;
             if let Some(p) = self.player.as_mut() { p.play(false) }
-            let (model, pics): (Vec<PathBuf>, Vec<PathBuf>) = kit.into_iter().partition(|p| kit::is_model(p));
+            let (model, rest): (Vec<PathBuf>, Vec<PathBuf>) = kit.into_iter().partition(|p| kit::is_model(p));
+            let (papers, pics): (Vec<PathBuf>, Vec<PathBuf>) = rest.into_iter().partition(|p| manual::is_pdf(p));
             // 一次把模型和圖都丟進來，就直接開始；分次丟的，等按「開始」
             let go = !model.is_empty() && pics.len() > 1 && !self.editor.as_ref().is_some_and(|e| e.dirty);
-            self.kit.add(model.into_iter().next(), pics);
+            self.kit.add(model.into_iter().next(), pics, papers);
             if go { self.kit.start(ctx) }
             return;
         }
@@ -862,13 +866,14 @@ fn auto_cli(args: &[PathBuf]) -> i32 {
     let go = || -> hap::Res<()> {
         let (out, files) = args.split_first().ok_or("用法：--auto 輸出.json 模型 圖片…")?;
         let mut pieces = vec![];
-        for m in files.iter().filter(|f| !auto::is_image(f)) { pieces.extend(stage::import(m)?) }
+        for m in files.iter().filter(|f| kit::is_model(f)) { pieces.extend(stage::import(m)?) }
+        let book = kit::papers(&files.iter().filter(|f| manual::is_pdf(f)).cloned().collect::<Vec<_>>(), &mut |e| eprintln!("{e}"));
         let images: Vec<PathBuf> = files.iter().filter(|f| auto::is_image(f)).cloned().collect();
         let name = out.file_stem().unwrap_or_default().to_string_lossy();
-        let mut r = auto::run(&name, 30., pieces, &images, &|s| eprintln!("{s}"))?;
+        let mut r = auto::run(&name, 30., pieces, &images, &book, &|s| eprintln!("{s}"))?;
         for f in &r.found { println!("{}　{}　{:?} {}", r.stage.screens[f.screen].name, r.stage.pieces.iter().filter(|p| p.screen == f.screen as i32).count(), f.sure, f.text) }
         println!("{}", r.note);
-        println!("可分成 {} 座機關", auto::lifts(&mut r.stage));
+        if r.stage.lifts.is_empty() { println!("可分成 {} 座機關", auto::lifts(&mut r.stage)) } else { println!("{} 座機關", r.stage.lifts.len()) }
         r.stage.save(out)
     };
     match go() { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } }
@@ -878,6 +883,16 @@ fn main() -> eframe::Result {
     let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if let Some(m) = args.first().and_then(|a| a.to_str()).filter(|a| *a == "--check" || *a == "--bench").map(String::from) {
         std::process::exit(headless(&m, &args.split_off(1)));
+    }
+    if args.first().is_some_and(|a| a == "--read") {
+        for p in &args[1..] {
+            println!("== {}", p.display());
+            if p.extension().is_some_and(|e| e == "pdf") { println!("{:#?}", manual::load(p)); continue }
+            let t = std::time::Instant::now();
+            for t in ai::reader().unwrap().read(&image::open(p).unwrap().to_rgb8()).unwrap() { println!("{:.2} {:?} {:?}", t.sure, t.text, t.at.map(|x| x as i32)) }
+            println!("{:?}", t.elapsed());
+        }
+        return Ok(());
     }
     if args.first().is_some_and(|a| a == "--auto") { std::process::exit(auto_cli(&args.split_off(1))) }
     // 顯示卡不支援反鋸齒時，關掉反鋸齒重開一次

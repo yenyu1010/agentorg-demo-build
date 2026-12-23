@@ -382,6 +382,10 @@ pub fn import(path: &Path) -> Res<Vec<Piece>> {
         out.push(Piece { name, mapped, vertices: v, ..Default::default() });
     }
     if out.is_empty() { return Err("模型裡沒有任何物件".into()) }
+    // OBJ 沒有寫單位：整座舞台大到不合理時，當成公分或公釐
+    let big = (0..3).map(|k| { let s = out.iter().flat_map(|p| p.vertices.iter().skip(k).step_by(5)).fold((f32::MAX, f32::MIN), |a, &x| (a.0.min(x), a.1.max(x))); s.1 - s.0 }).fold(0., f32::max);
+    let k = if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("obj")) || big < 300. { 1. } else if big < 30_000. { 0.01 } else { 0.001 };
+    if k != 1. { for q in out.iter_mut().flat_map(|p| p.vertices.chunks_exact_mut(5)) { for x in &mut q[..3] { *x *= k } } }
     Ok(out)
 }
 
