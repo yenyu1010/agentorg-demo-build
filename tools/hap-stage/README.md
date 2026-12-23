@@ -1,4 +1,4 @@
-# HAP 舞台預覽
+# 演唱會預覽通用
 
 把一首歌的全部影片同步播放在 3D 舞台上，並逐格檢查。原生桌面程式，不需要 Python 或瀏覽器。舞台與機關可在程式內的「後台」設定，不限哪一場演出。
 
@@ -40,10 +40,23 @@ MP4 的重複格因為有損壓縮不會完全相同，改以「變化量遠小�
 ## 後台（換場次）
 上方「後台」。每個場次各自記住螢幕、機關、陣型、視角與機關位置，存在 `%LOCALAPPDATA%\hap-stage-shows`，更新程式不會消失；可匯出給別台電腦。
 
-1. 新增場次，匯入 FBX／OBJ 模型（或拖進視窗）。物件名稱帶像素尺寸（`main_1920x1080`）會自動建成螢幕；沒有模型可用「加長方形螢幕」
+### 自動設定
+把舞台模型（FBX／OBJ）、input 圖（整張展開圖）、全部 output 圖（每面螢幕一張）一次拖進視窗，或拖進裝著它們的資料夾。程式會建立新場次：
+- 每張 output 變成一面螢幕，像素取自圖檔尺寸，檔名關鍵字取自圖檔名稱
+- 以圖上的外形比對模型零件；外形相同的（例如三座橋）用它們在 input 裡的位置分辨。input 可以是縮圖，output 在 input 裡可以轉 90 度的倍數
+- 立面依牆面順序與圖上的分界線對位
+- output 圖直接貼在 3D 舞台上，綠色是對好了，黃色請確認，紅色要手動指定
+
+沒有 input 也能做，只是外形相同的螢幕改靠名稱分辨。沒有模型時，照 input 排成平面。限制：output 圖要是最後的像素尺寸，螢幕以外要透明或單一灰階底色。
+
+### 手動設定
+1. 新增場次，匯入 FBX／OBJ 模型（拖進視窗後按「只把模型匯入目前場次」）。物件名稱帶像素尺寸（`main_1920x1080`）會自動建成螢幕；沒有模型可用「加長方形螢幕」
 2. 螢幕：名稱、像素、檔名關鍵字、貼圖方向。畫面上的箭頭朝向影片上方
-3. 機關：點選會一起動的零件（Shift 多選）建立，可升降、左右、前後、水平旋轉
+3. 機關：點選會一起動的零件（Shift 多選）建立，可升降、左右、前後、水平旋轉。「依台面自動分機關」會替每塊水平台面各建一座，貼著它的立面一起動
 4. 陣型與視角：把機關位置、鏡頭角度存成按鈕
+
+## 輸出 MP4
+播放列的「輸出 MP4…」用目前的視角（舞台或平面）、螢幕開關與機關位置，連同選定的聲音輸出成 H.264＋AAC。可選 720p／1080p／4K、整首或一段。逐格繪製，不會掉格，速度依電腦而定。畫面上的名稱標籤不會錄進去。
 
 ## 檢查內容
 - 載入後立即顯示：格數是否一致、缺格、尺寸、影格率、有沒有聲音軌、聲音與畫面長度差
@@ -52,15 +65,16 @@ MP4 的重複格因為有損壓縮不會完全相同，改以「變化量遠小�
 
 ## 命令列
 - `hap-stage --check 資料夾`：列出問題，有錯誤時結束代碼為 1
+- `hap-stage --auto 輸出.json 模型 圖片…`：不開視窗跑一次自動設定（含自動分機關），環境變數 `HAP_AUTO_LOG=1` 會列出候選與分數
 - `hap-stage --bench 資料夾`：測試硬碟讀取加解壓的極限速度
 
 ## 舞台檔格式
 由後台產生的 JSON，欄位見 `src/stage.rs`。零件頂點為 `x,y,z,u,v`，每 3 點一個三角形，單位公尺、Y 向上，v 由上往下。舊版（頂點直接放在螢幕裡）仍可讀取。舞台檔含專案資料，不放進版本庫。
 
 ## 建置
-`cargo build --release`。Linux 上建 Windows 版：`cargo build --release --target x86_64-pc-windows-gnu`（需 mingw-w64）。Linux 需 `libasound2-dev`。
+`cargo build --release`。Linux 上建 Windows 版：`cargo build --release --target x86_64-pc-windows-gnu`（需 mingw-w64 的 gcc 與 g++，兩者同為 win32 或 posix 版）。Linux 需 `libasound2-dev`。
 
 精簡版 ffmpeg（只解 H.264、H.265、DXV）：FFmpeg 7.1.1，`--disable-everything --disable-autodetect --disable-network --enable-decoder=h264,hevc,dxv --enable-demuxer=mov --enable-parser=h264,hevc --enable-encoder=rawvideo --enable-muxer=rawvideo --enable-protocol=file,pipe --enable-filter=scale,format,null,setparams`。
 
 ## 授權
-`src/dxv.rs` 移植自 FFmpeg，採 LGPL 2.1 以上。隨附的 `ffmpeg` 同為 LGPL 2.1 以上。
+`src/dxv.rs` 移植自 FFmpeg，採 LGPL 2.1 以上。隨附的 `ffmpeg` 同為 LGPL 2.1 以上。MP4 輸出使用 OpenH264（BSD 2-Clause）與 Fraunhofer FDK AAC（自有授權），散布時要附上兩者的授權文字。

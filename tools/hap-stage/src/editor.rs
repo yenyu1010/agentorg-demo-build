@@ -3,7 +3,8 @@ use crate::stage::{import, pixels, Lift, Move, Piece, Preset, Screen, Shape, Sta
 use crate::view::{self, EditItem, V3};
 use crate::{proxy, App, AMBER, BLUE, GREEN, RED};
 use eframe::egui::{self, DragValue, RichText};
-use std::collections::BTreeSet;
+use crate::auto::Sure;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 pub fn shows_dir() -> PathBuf { proxy::default_dir().with_file_name("hap-stage-shows") }
@@ -55,13 +56,15 @@ pub struct Editor {
     unused: bool, // 顯示未使用的零件
     filter: String,
     scale: f32,
-    note: String,
+    pub note: String,
+    pub found: HashMap<String, (usize, Sure, String)>, // 自動設定的結果：螢幕代號 ->（output 圖序號、把握、說明）
+    pub guide: bool, // 3D 上顯示 output 圖
     sure: bool, // 刪除場次的第二次確認
 }
 
 impl Editor {
     pub fn new(s: &Stage) -> Editor {
-        Editor { test: vec![0.; s.lifts.len()], draft: s.clone(), shape: Shape::default(), touch: true, dirty: false, posed: vec![], views: vec![], sel: BTreeSet::new(), hidden: BTreeSet::new(), aim: None, tab: Tab::Screens, screen: None, lift: None, unused: true, filter: String::new(), scale: 1., note: String::new(), sure: false }
+        Editor { test: vec![0.; s.lifts.len()], draft: s.clone(), shape: Shape::default(), touch: true, dirty: false, posed: vec![], views: vec![], sel: BTreeSet::new(), hidden: BTreeSet::new(), found: HashMap::new(), guide: false, aim: None, tab: Tab::Screens, screen: None, lift: None, unused: true, filter: String::new(), scale: 1., note: String::new(), sure: false }
     }
 
     fn edited(&mut self) { self.touch = true; self.dirty = true }
@@ -91,7 +94,8 @@ impl Editor {
                 Tab::Lifts => self.lift.is_some_and(|k| p.lift == k as i32),
                 Tab::Looks => false,
             };
-            EditItem { on: self.visible(i), screen: p.screen, selected: self.sel.contains(&i), mark }
+            let guide = self.draft.screens.get(p.screen as usize).filter(|_| self.guide && p.screen >= 0).and_then(|s| self.found.get(&s.id)).map(|f| f.0);
+            EditItem { on: self.visible(i), screen: p.screen, selected: self.sel.contains(&i), mark, guide }
         }).collect()
     }
 
@@ -182,6 +186,15 @@ impl App {
         }
     }
 
+    /// 存成新的場次並打開
+    pub fn new_show(&mut self, mut s: Stage, ctx: &egui::Context) -> Option<PathBuf> {
+        let p = file_for(&s.name, None);
+        s.name = p.file_stem().unwrap().to_string_lossy().into_owned();
+        if let Err(e) = s.save(&p) { self.message = e; return None }
+        self.open_show(&p, ctx);
+        Some(p)
+    }
+
     fn show_row(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let dirty = self.editor.as_ref().is_some_and(|e| e.dirty);
@@ -193,15 +206,12 @@ impl App {
         ui.add_enabled_ui(!dirty, |ui| ui.horizontal_wrapped(|ui| {
             if ui.button("新增").on_hover_text("建立空白場次，再匯入 3D 模型或手動加螢幕").clicked() {
                 let s = Stage { name: "新場次".into(), fps: 30., ..Default::default() };
-                let p = file_for(&s.name, None);
-                let s = Stage { name: p.file_stem().unwrap().to_string_lossy().into_owned(), ..s };
-                match s.save(&p) { Ok(()) => self.open_show(&p, &ctx), Err(e) => self.message = e }
+                self.new_show(s, &ctx);
             }
             if ui.button("複製").on_hover_text("以目前場次為底，另建一個").clicked() {
                 let mut s = self.stage.clone();
-                let p = file_for(&format!("{} 複本", s.name), None);
-                s.name = p.file_stem().unwrap().to_string_lossy().into_owned();
-                match s.save(&p) { Ok(()) => self.open_show(&p, &ctx), Err(e) => self.message = e }
+                s.name = format!("{} 複本", s.name);
+                self.new_show(s, &ctx);
             }
             if ui.button("匯入").on_hover_text("讀取別台電腦匯出的舞台檔").clicked() {
                 if let Some(f) = rfd::FileDialog::new().add_filter("舞台檔", &["json"]).pick_file() { self.import_show(&f, &ctx) }
@@ -227,6 +237,7 @@ impl App {
 
     pub fn editor_ui(&mut self, ui: &mut egui::Ui) {
         self.show_row(ui);
+        self.kit_ui(ui);
         if self.editor.is_none() { self.editor = Some(Editor::new(&self.stage)) }
         if !self.message.is_empty() { ui.colored_label(RED, &self.message); }
         let cam = self.cam;
@@ -305,12 +316,26 @@ fn screens(ui: &mut egui::Ui, e: &mut Editor) {
         }
     });
     if e.draft.screens.is_empty() { ui.weak("還沒有螢幕。先匯入 3D 模型，或加長方形螢幕。"); return }
+    if !e.found.is_empty() {
+        ui.checkbox(&mut e.guide, "在舞台上顯示 output 圖").on_hover_text("字看起來是正的、位置也對，就是對好了");
+        ui.horizontal(|ui| for (s, t) in [(Sure::Yes, "對好了"), (Sure::Check, "請確認"), (Sure::No, "要手動指定")] { ui.colored_label(crate::kit::colour(s), format!("■ {t}")); });
+    }
     egui::ScrollArea::vertical().id_salt("screens").max_height(170.).auto_shrink([false, true]).show(ui, |ui| for (k, s) in e.draft.screens.iter().enumerate() {
         let c = e.draft.pieces.iter().filter(|p| p.screen == k as i32).count();
-        if ui.selectable_label(e.screen == Some(k), format!("{}　{}×{}　{c} 個零件", s.name, s.width, s.height)).clicked() { e.screen = Some(k); e.sel.clear() }
+        let mut text = RichText::new(format!("{}　{}×{}　{c} 個零件", s.name, s.width, s.height));
+        if let Some(f) = e.found.get(&s.id) { text = text.color(crate::kit::colour(f.1)) }
+        if ui.selectable_label(e.screen == Some(k), text).clicked() { e.screen = Some(k); e.sel.clear() }
     });
     let Some(k) = e.screen.filter(|&k| k < e.draft.screens.len()) else { ui.weak("點清單或 3D 畫面選一面螢幕來修改"); return };
     ui.group(|ui| {
+        let id = e.draft.screens[k].id.clone();
+        if let Some(f) = e.found.get_mut(&id).filter(|f| f.1 != Sure::Yes) {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(crate::kit::colour(f.1), &f.2);
+                if ui.button("我確認過了").clicked() { f.1 = Sure::Yes }
+            });
+            if f.1 == Sure::No { ui.weak("在 3D 畫面點選它的零件（Shift 可多選），再按下面的「加進來」"); }
+        }
         let s = &mut e.draft.screens[k];
         ui.horizontal(|ui| {
             ui.label("名稱");
@@ -354,6 +379,11 @@ fn screens(ui: &mut egui::Ui, e: &mut Editor) {
                 for &i in &e.sel { e.draft.pieces[i].screen = k as i32 }
                 e.edited();
             }
+            let mut to = None;
+            egui::ComboBox::from_id_salt("swap").width(90.).selected_text("和別面對調").show_ui(ui, |ui| for (j, s) in e.draft.screens.iter().enumerate().filter(|x| x.0 != k) {
+                if ui.selectable_label(false, &s.name).clicked() { to = Some(j) }
+            });
+            if let Some(j) = to { crate::kit::swap(&mut e.draft, k, j); e.edited() }
             if ui.button("刪除這面螢幕").clicked() { e.draft.drop_screen(k); e.screen = None; e.sel.clear(); e.hidden.clear(); e.edited() }
         });
     });
@@ -401,6 +431,14 @@ fn lifts(ui: &mut egui::Ui, e: &mut Editor) {
         let k = e.draft.lifts.len() - 1;
         for &i in &e.sel { e.draft.pieces[i].lift = k as i32 }
         e.lift = Some(k);
+        e.edited();
+    }
+    if ui.button("依台面自動分機關").on_hover_text("每塊水平的台面各建一座，貼著它的立面會跟著一起動。不需要的再刪掉").clicked() {
+        let n = crate::auto::lifts(&mut e.draft);
+        e.test.resize(e.draft.lifts.len(), 0.);
+        e.note = if n > 0 { format!("建了 {n} 座機關，請檢查上下限") } else { "沒有找到可以分的台面".into() };
+        e.sel.clear();
+        e.hidden.clear();
         e.edited();
     }
     if e.draft.lifts.is_empty() { ui.weak("還沒有機關。先在 3D 畫面點選會一起動的零件（按住 Shift 可多選），再按上面的按鈕。地屏和它的立面屏要選在一起。"); return }

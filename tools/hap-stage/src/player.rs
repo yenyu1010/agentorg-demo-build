@@ -53,6 +53,7 @@ pub struct Player {
     pub moved: bool,     // 使用者跳到別處或開始播放
     pub stalled: bool,   // 正在等硬碟或解壓
     pub preroll: bool,   // 剛按播放，先備妥幾格再開始
+    pub exporting: bool, // 輸出影片中：依序一格一格準備
     pub load: Arc<Load>,
     clock: f64,
     moved_shown: bool,   // 跳轉後的第一格不算掉格
@@ -140,7 +141,7 @@ impl Player {
         }
         let total = clips.iter().map(|c| (c.total() as f64 / c.fps * fps - 1e-4).ceil() as usize).max().unwrap_or(0);
         let slots = clips.into_iter().map(|clip| Slot { clip, proxy: None, visible: true, state: "", ready: HashMap::new(), pending: HashSet::new(), current: None }).collect();
-        Player { slots, fps, total, stride: 1, playing: false, shown: None, target: 0, skipped: 0, moved: false, stalled: false, preroll: false, load, clock: 0., moved_shown: true, sharp: true, sharp_shown: true, touched: Instant::now(), queue, done }
+        Player { slots, fps, total, stride: 1, playing: false, shown: None, target: 0, skipped: 0, moved: false, stalled: false, exporting: false, preroll: false, load, clock: 0., moved_shown: true, sharp: true, sharp_shown: true, touched: Instant::now(), queue, done }
     }
 
     /// 目前播放每秒需要從硬碟讀多少
@@ -186,6 +187,9 @@ impl Player {
         self.shown = None;
     }
 
+    /// 全部重新上傳一次
+    pub fn refresh(&mut self) { self.shown = None; for s in &mut self.slots { s.current = None } }
+
     pub fn set_proxy(&mut self, i: usize, p: Option<Arc<Proxy>>) { self.slots[i].proxy = p }
 
     /// 停下來後還要再畫，直到換成原始畫質
@@ -200,7 +204,7 @@ impl Player {
             self.slots[i].ready.insert(k, r);
         }
         // 拖時間軸時先用順播檔，停住 0.25 秒才讀原始檔
-        self.sharp = !self.playing && self.touched.elapsed().as_secs_f32() > 0.25;
+        self.sharp = !self.playing && !self.exporting && self.touched.elapsed().as_secs_f32() > 0.25;
         if self.preroll {
             let n = 6.min((self.total - self.target).div_ceil(self.stride));
             self.preroll = self.touched.elapsed().as_secs_f32() < 1.5 && !(0..n).all(|k| self.ready(self.target + k * self.stride));
@@ -259,7 +263,7 @@ impl Player {
     fn schedule(&mut self) {
         // 順播檔很小，可以多備一些；原始檔一格就將近 100 MB
         let light = !self.sharp && self.slots.iter().all(|s| !s.visible || s.proxy.is_some());
-        let lead = if !self.playing { 1 } else if light { 24 } else { 6 };
+        let lead = if !self.playing && !self.exporting { 1 } else if light { 24 } else { 6 };
         let frames: Vec<usize> = (0..lead.min(self.total.div_ceil(self.stride)))
             .map(|k| (self.target + k * self.stride) % self.total.max(1)).collect(); // 超過結尾就備妥開頭（循環）
         let plan: Vec<Vec<(usize, Key)>> = frames.iter().map(|&n| {

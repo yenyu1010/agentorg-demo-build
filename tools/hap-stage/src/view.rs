@@ -160,6 +160,7 @@ pub struct Renderer {
     body: Mesh, // 升起的台身
     edit: Vec<Mesh>, // 後台：每個零件
     tex: Vec<Vec<Texture>>,
+    guides: Vec<glow::Texture>, // 後台：每張 output 圖
     pub error: Option<String>,
     pub upload_ms: f32, // 最近一次換格的上傳時間
 }
@@ -181,9 +182,9 @@ fn mesh(gl: &glow::Context, v: &[f32]) -> Mesh {
 }
 
 pub struct Item { pub on: bool, pub alert: bool }
-pub struct Scene { pub vp: M4, pub flat: bool, pub items: Vec<Item>, pub uploads: Vec<(usize, Arc<Picture>)>, pub clear: Vec<usize>, pub edit: Option<Vec<EditItem>> }
+pub struct Scene { pub vp: M4, pub flat: bool, pub items: Vec<Item>, pub uploads: Vec<(usize, Arc<Picture>)>, pub clear: Vec<usize>, pub edit: Option<Vec<EditItem>>, pub guides: Option<Vec<(u32, u32, Vec<u8>)>>, pub shot: Option<crate::export::Shot> }
 /// 後台裡一個零件的畫法
-pub struct EditItem { pub on: bool, pub screen: i32, pub selected: bool, pub mark: bool }
+pub struct EditItem { pub on: bool, pub screen: i32, pub selected: bool, pub mark: bool, pub guide: Option<usize> }
 
 impl Renderer {
     pub fn new(gl: &glow::Context) -> Result<Renderer, String> {
@@ -206,7 +207,7 @@ impl Renderer {
                 let k = i as f32 * 5.;
                 for p in [[k, -60.], [k, 60.], [-60., k], [60., k]] { g.extend([p[0], 0., p[1], 0., 0.]) }
             }
-            Ok(Renderer { prog, solid: vec![], flat: vec![], grid: mesh(gl, &g), body: mesh(gl, &[]), edit: vec![], tex: vec![], error: None, upload_ms: 0. })
+            Ok(Renderer { prog, solid: vec![], flat: vec![], grid: mesh(gl, &g), body: mesh(gl, &[]), edit: vec![], tex: vec![], guides: vec![], error: None, upload_ms: 0. })
         }
     }
 
@@ -270,6 +271,20 @@ impl Renderer {
         }
     }
 
+    fn set_guides(&mut self, gl: &glow::Context, g: &[(u32, u32, Vec<u8>)]) {
+        for t in self.guides.drain(..) { unsafe { gl.delete_texture(t) } }
+        for (w, h, d) in g {
+            unsafe {
+                let id = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(id));
+                for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE), (glow::TEXTURE_MAX_LEVEL, 0)] { gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32) }
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, *w as i32, *h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(d)));
+                self.guides.push(id);
+            }
+        }
+    }
+
     pub fn paint(&mut self, gl: &glow::Context, s: &Scene) {
         unsafe {
             gl.active_texture(glow::TEXTURE0);
@@ -283,6 +298,60 @@ impl Renderer {
                 let e = gl.get_error();
                 self.error = (e != glow::NO_ERROR).then(|| format!("顯示卡無法載入影像（錯誤 {e:#x}），可能是顯示記憶體不足"));
             }
+            if let Some(g) = &s.guides { self.set_guides(gl, g) }
+            if let Some(shot) = &s.shot { if let Err(e) = self.shoot(gl, s, shot) { self.error = Some(e) } }
+            self.draw(gl, s, &s.vp);
+        }
+    }
+
+    /// 另外畫一張固定尺寸的畫面，讀回來交給編碼器
+    fn shoot(&self, gl: &glow::Context, s: &Scene, shot: &crate::export::Shot) -> Result<(), String> {
+        let (w, h) = (shot.w as i32, shot.h as i32);
+        unsafe {
+            let old = gl.get_parameter_framebuffer(glow::FRAMEBUFFER_BINDING);
+            let mut view = [0; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut view);
+            gl.disable(glow::SCISSOR_TEST);
+            let samples = gl.get_parameter_i32(glow::MAX_SAMPLES).min(4);
+            let make = |samples: i32, deep: bool| -> Result<(glow::Framebuffer, Vec<glow::Renderbuffer>), String> {
+                let f = gl.create_framebuffer()?;
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(f));
+                let mut all = vec![];
+                for (kind, at) in [(glow::RGBA8, glow::COLOR_ATTACHMENT0), (glow::DEPTH_COMPONENT24, glow::DEPTH_ATTACHMENT)].into_iter().take(1 + deep as usize) {
+                    let r = gl.create_renderbuffer()?;
+                    gl.bind_renderbuffer(glow::RENDERBUFFER, Some(r));
+                    gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, samples, kind, w, h);
+                    gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, at, glow::RENDERBUFFER, Some(r));
+                    all.push(r);
+                }
+                if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE { return Err("顯示卡無法輸出這個尺寸，請選小一點的".into()) }
+                Ok((f, all))
+            };
+            let (a, b) = (make(samples, true)?, make(0, false)?);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(a.0));
+            gl.viewport(0, 0, w, h);
+            self.draw(gl, s, &shot.vp);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(a.0));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(b.0));
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(b.0));
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            gl.read_pixels(0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
+            for (f, all) in [a, b] { gl.delete_framebuffer(f); for r in all { gl.delete_renderbuffer(r) } }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, old);
+            gl.viewport(view[0], view[1], view[2], view[3]);
+            gl.enable(glow::SCISSOR_TEST);
+            shot.waiting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = shot.to.send(px);
+            shot.taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn draw(&self, gl: &glow::Context, s: &Scene, vp: &M4) {
+        unsafe {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
             gl.depth_mask(true);
@@ -294,7 +363,7 @@ impl Renderer {
             gl.use_program(Some(self.prog));
             let loc = |n| gl.get_uniform_location(self.prog, n);
             let (mode, crop, mixk) = (loc("mode"), loc("crop"), loc("mixk"));
-            gl.uniform_matrix_4_f32_slice(loc("vp").as_ref(), false, &s.vp);
+            gl.uniform_matrix_4_f32_slice(loc("vp").as_ref(), false, vp);
             gl.uniform_1_i32(loc("a").as_ref(), 0);
             gl.uniform_1_i32(loc("b").as_ref(), 1);
             gl.uniform_3_f32(loc("tint").as_ref(), 1., 0.05, 0.1);
@@ -310,6 +379,16 @@ impl Renderer {
             }
             for (m, it) in self.edit.iter().zip(s.edit.iter().flatten()) {
                 if m.n == 0 || !it.on { continue }
+                if let Some(t) = it.guide.and_then(|i| self.guides.get(i)) {
+                    gl.uniform_1_i32(mode.as_ref(), 1);
+                    gl.uniform_2_f32(crop.as_ref(), 1., 1.);
+                    gl.uniform_3_f32(loc("tint").as_ref(), 1., 0.45, 0.1);
+                    gl.uniform_1_f32(mixk.as_ref(), if it.selected { 0.6 } else if it.mark { 0.25 } else { 0. });
+                    gl.bind_texture(glow::TEXTURE_2D, Some(*t));
+                    gl.bind_vertex_array(Some(m.vao));
+                    gl.draw_arrays(glow::TRIANGLES, 0, m.n);
+                    continue;
+                }
                 gl.uniform_1_i32(mode.as_ref(), if it.screen >= 0 { 6 } else { -2 });
                 let h = it.screen as f32 * 0.38;
                 let c = [0., 0.33, 0.67].map(|k| 0.32 + 0.24 * ((h + k) * std::f32::consts::TAU).cos());

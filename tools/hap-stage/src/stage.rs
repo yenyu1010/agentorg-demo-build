@@ -313,7 +313,13 @@ impl Stage {
         let same: Vec<usize> = (0..self.screens.len()).filter(|&i| self.screens[i].fits(c)).collect();
         if same.len() == 1 { return Some(same[0]) }
         let pool: Vec<usize> = if same.is_empty() { (0..self.screens.len()).collect() } else { same };
-        pool.into_iter().filter(|&i| score(&self.screens[i]) > 0).max_by_key(|&i| score(&self.screens[i]))
+        if let Some(k) = pool.iter().copied().filter(|&i| score(&self.screens[i]) > 0).max_by_key(|&i| score(&self.screens[i])) { return Some(k) }
+        // 叫法不同（bridge_3、qiao-3）但尺寸相同時，看共同的字或編號；檔名第一段是歌曲編號，不算
+        let words: std::collections::HashSet<String> = crate::auto::tokens(stem.split_once('_').map_or("", |x| x.1)).into_iter().collect();
+        let share = |i: usize| crate::auto::tokens(&self.screens[i].aliases.join(" ")).into_iter().collect::<std::collections::HashSet<_>>().intersection(&words).count();
+        let best = pool.iter().map(|&i| share(i)).max().filter(|&n| n > 0 && self.screens[pool[0]].fits(c))?;
+        let mut top = pool.into_iter().filter(|&i| share(i) == best);
+        top.next().filter(|_| top.next().is_none())
     }
 
     /// 刪掉一面螢幕；零件留著，變成未使用

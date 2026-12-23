@@ -15,6 +15,16 @@ snap = "1"
 symphonia-core = "0.5"
 symphonia-codec-aac = "0.5"
 ufbx = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff", "bmp"] }
+openh264 = "0.9"
+fdk-aac = "0.8"
+
+# 測試有大量逐像素計算
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

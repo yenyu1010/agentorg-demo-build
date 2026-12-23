@@ -1,0 +1,6 @@
+# fdk-aac 在 mingw 上少了這個定義會重複宣告（SHORT 與 FIXP_SGL 是同一型別）
+[env]
+CFLAGS_x86_64_pc_windows_gnu = "-D__LP64__"
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]

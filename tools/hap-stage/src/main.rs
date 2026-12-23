@@ -1,9 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod check;
+mod auto;
 mod dxv;
 mod editor;
+mod export;
 mod ffmpeg;
 mod hap;
+mod kit;
 mod library;
 mod player;
 mod proxy;
@@ -101,6 +104,12 @@ struct App {
     views: Vec<stage::View>,
     stage_path: Option<PathBuf>,
     editor: Option<editor::Editor>,
+    kit: kit::Kit, // 自動設定用的模型和圖
+    guides: Option<Vec<(u32, u32, Vec<u8>)>>, // 等著送進顯示卡的 output 圖
+    export: Option<export::Export>, // 正在輸出 MP4
+    out: (bool, usize, Option<(usize, usize)>, String), // 輸出視窗：開著、尺寸、範圍（None 整首）、上次結果
+    shot: Option<export::Shot>, // 這次重畫要另外畫的一格
+    canvas_aspect: f32,
     editing: bool, // 正在後台
     quit: bool, // 已提醒過有未儲存的修改
     pose_new: bool,
@@ -143,7 +152,7 @@ impl App {
         let (stage, stage_path, message) = default_stage();
         let shape = stage.shape();
         let views = stage.views(&shape);
-        let mut a = App { stage, stage_new: true, lifts: vec![], posed: vec![], shape, stage_path, editor: None, editing: false, quit: false, cam: Camera::of(&views[0]), views, pose_new: true, lifts_saved: vec![], files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, library: vec![], clear_used: vec![], linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
+        let mut a = App { stage, stage_new: true, lifts: vec![], posed: vec![], shape, stage_path, editor: None, export: None, out: Default::default(), shot: None, canvas_aspect: 16. / 9., kit: Default::default(), guides: None, editing: false, quit: false, cam: Camera::of(&views[0]), views, pose_new: true, lifts_saved: vec![], files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, library: vec![], clear_used: vec![], linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
         a.reset_lifts();
         a.cache_size = proxy::usage(&a.cache, false);
         a.library = library::load(&a.cache);
@@ -158,13 +167,20 @@ impl App {
             self.import_show(&j.clone(), ctx);
             return;
         }
-        let model = |p: &&PathBuf| p.extension().is_some_and(|e| ["fbx", "obj"].iter().any(|x| e.eq_ignore_ascii_case(x)));
-        if let Some(m) = paths.iter().find(model) {
+        let files = movs(paths);
+        let kit = kit::gather(paths);
+        // 影片資料夾裡夾帶的縮圖或模型不算；直接拖模型、圖片，或資料夾裡沒有影片才算
+        let direct = paths.iter().any(|p| !p.is_dir() && (auto::is_image(p) || kit::is_model(p)));
+        if !kit.is_empty() && (direct || files.is_empty()) {
             self.editing = true;
-            self.editor.get_or_insert_with(|| editor::Editor::new(&self.stage)).add_model(m);
+            if let Some(p) = self.player.as_mut() { p.play(false) }
+            let (model, pics): (Vec<PathBuf>, Vec<PathBuf>) = kit.into_iter().partition(|p| kit::is_model(p));
+            // 一次把模型和圖都丟進來，就直接開始；分次丟的，等按「開始」
+            let go = !model.is_empty() && pics.len() > 1 && !self.editor.as_ref().is_some_and(|e| e.dirty);
+            self.kit.add(model.into_iter().next(), pics);
+            if go { self.kit.start(ctx) }
             return;
         }
-        let files = movs(paths);
         if files.is_empty() { self.message = "找不到 .mov 或 .mp4 檔案".into(); return }
         self.message.clear();
         self.songs = files.iter().map(|f| song_of(f)).collect();
@@ -554,6 +570,7 @@ impl App {
             }
             let n = p.shown.unwrap_or(0);
             ui.monospace(format!("{}  #{n}", timecode(n, p.fps)));
+            if ui.button("輸出 MP4…").on_hover_text("用目前的視角，連同聲音輸出成一支影片").clicked() { p.play(false); self.out.0 = true }
             let mut half = p.stride == 2;
             if ui.checkbox(&mut half, "每 2 格播 1 格").on_hover_text("電腦跑不動時使用").changed() { p.stride = if half { 2 } else { 1 } }
             if p.playing && self.meter.2 > 0. {
@@ -597,6 +614,7 @@ impl App {
             self.cam.dist = (self.cam.dist * (-z * 0.002).exp()).clamp(0.5, 3000.);
         }
         let aspect = rect.width() / rect.height().max(1.);
+        self.canvas_aspect = aspect;
         let (tiles, size) = view::flat_layout(&self.stage.screens);
         let flat = self.flat && !self.editing;
         let vp = if flat { view::flat_matrix(size, aspect) } else { self.cam.matrix(aspect) };
@@ -606,7 +624,7 @@ impl App {
             None => Item { on: false, alert: false },
         }).collect();
         let screen_of = |slot: usize| self.slot_of.iter().position(|s| *s == Some(slot));
-        let scene = Mutex::new(Scene { vp, flat, edit: self.editor.as_ref().filter(|_| self.editing).map(|e| e.items()), items, uploads: uploads.into_iter().filter_map(|(i, p)| Some((screen_of(i)?, p))).collect(), clear: std::mem::take(&mut self.clear) });
+        let scene = Mutex::new(Scene { vp, flat, edit: self.editor.as_ref().filter(|_| self.editing).map(|e| e.items()), items, uploads: uploads.into_iter().filter_map(|(i, p)| Some((screen_of(i)?, p))).collect(), clear: std::mem::take(&mut self.clear), guides: self.guides.take(), shot: self.shot.take() });
         let rend = self.renderer.clone();
         let stage = std::mem::take(&mut self.stage_new).then(|| self.stage.screens.clone());
         let pose = (std::mem::take(&mut self.pose_new) || stage.is_some()).then(|| {
@@ -638,6 +656,8 @@ impl App {
                 let mut s = scene.lock().unwrap();
                 r.paint(gl, &s);
                 s.uploads.clear();
+                s.guides = None;
+                s.shot = None;
             }
         })) });
         match self.renderer.lock().unwrap().as_ref() {
@@ -693,11 +713,13 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let drop: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !drop.is_empty() { self.open(&drop, ctx) }
-        self.keys(ctx);
-        egui::SidePanel::right("side").default_width(360.).show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| if self.editing { self.editor_ui(ui) } else { self.side(ui) }));
-        egui::TopBottomPanel::bottom("bar").show(ctx, |ui| { ui.add_space(6.); self.transport(ui); ui.add_space(4.) });
+        if !drop.is_empty() && self.export.is_none() { self.open(&drop, ctx) }
+        self.kit_poll(ctx);
+        if self.export.is_none() { self.keys(ctx) }
+        egui::SidePanel::right("side").default_width(360.).show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| if self.export.is_some() { ui.disable(); self.side(ui) } else if self.editing { self.editor_ui(ui) } else { self.side(ui) }));
+        egui::TopBottomPanel::bottom("bar").show(ctx, |ui| { ui.add_space(6.); if self.export.is_some() { self.export_ui(ui) } else { self.transport(ui) } ui.add_space(4.) });
         egui::TopBottomPanel::top("top").show(ctx, |ui| ui.horizontal(|ui| {
+            if self.export.is_some() { ui.disable() }
             for (t, f, e) in [("舞台", false, false), ("平面", true, false), ("後台", false, true)] {
                 let on = self.editing == e && (e || self.flat == f);
                 let dirty = e && self.editor.as_ref().is_some_and(|e| e.dirty);
@@ -725,7 +747,8 @@ impl eframe::App for App {
         let dt = ctx.input(|i| i.unstable_dt).min(0.25) as f64;
         let now = ctx.input(|i| i.time);
         let mut up = vec![];
-        if let Some(p) = self.player.as_mut() {
+        self.export_window(ctx);
+        if self.export.is_some() { up = self.export_step(ctx) } else if let Some(p) = self.player.as_mut() {
             self.jumped |= std::mem::take(&mut p.moved);
             if let Some(r) = self.loading.as_ref().and_then(|r| r.try_recv().ok()) {
                 self.loading = None;
@@ -834,15 +857,33 @@ fn headless(mode: &str, paths: &[PathBuf]) -> i32 {
     g.as_ref().unwrap().iter().any(|i| i.error) as i32
 }
 
+/// --auto 輸出.json 模型與圖片…：不開視窗跑一次自動設定
+fn auto_cli(args: &[PathBuf]) -> i32 {
+    let go = || -> hap::Res<()> {
+        let (out, files) = args.split_first().ok_or("用法：--auto 輸出.json 模型 圖片…")?;
+        let mut pieces = vec![];
+        for m in files.iter().filter(|f| !auto::is_image(f)) { pieces.extend(stage::import(m)?) }
+        let images: Vec<PathBuf> = files.iter().filter(|f| auto::is_image(f)).cloned().collect();
+        let name = out.file_stem().unwrap_or_default().to_string_lossy();
+        let mut r = auto::run(&name, 30., pieces, &images, &|s| eprintln!("{s}"))?;
+        for f in &r.found { println!("{}　{}　{:?} {}", r.stage.screens[f.screen].name, r.stage.pieces.iter().filter(|p| p.screen == f.screen as i32).count(), f.sure, f.text) }
+        println!("{}", r.note);
+        println!("可分成 {} 座機關", auto::lifts(&mut r.stage));
+        r.stage.save(out)
+    };
+    match go() { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } }
+}
+
 fn main() -> eframe::Result {
     let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if let Some(m) = args.first().and_then(|a| a.to_str()).filter(|a| *a == "--check" || *a == "--bench").map(String::from) {
         std::process::exit(headless(&m, &args.split_off(1)));
     }
+    if args.first().is_some_and(|a| a == "--auto") { std::process::exit(auto_cli(&args.split_off(1))) }
     // 顯示卡不支援反鋸齒時，關掉反鋸齒重開一次
     let plain = std::env::var_os("HAP_STAGE_PLAIN").is_some();
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1500., 880.]).with_title("HAP 舞台預覽").with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1500., 880.]).with_title("演唱會預覽通用").with_drag_and_drop(true),
         depth_buffer: 24,
         multisampling: if plain { 0 } else { 4 },
         renderer: eframe::Renderer::Glow,
@@ -857,9 +898,105 @@ fn main() -> eframe::Result {
             Ok(())
         }
         Err(e) => {
-            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("HAP 舞台預覽").set_description(format!("無法開啟視窗，請更新顯示卡驅動程式。\n{e}")).show();
+            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("演唱會預覽通用").set_description(format!("無法開啟視窗，請更新顯示卡驅動程式。\n{e}")).show();
             Err(e)
         }
         Ok(()) => Ok(()),
     }
 }
+
+/// 輸出 MP4
+impl App {
+    fn export_window(&mut self, ctx: &egui::Context) {
+        let (mut open, mut go) = (self.out.0, false);
+        let Some(p) = self.player.as_ref().filter(|_| open && self.export.is_none()) else { return };
+        let (total, now, fps) = (p.total, p.target, p.fps);
+        // 沒有順播檔的 MP4、高畫質 DXV 畫不出來；其他格式只是比較慢
+        let blank = p.slots.iter().filter(|s| s.visible && s.proxy.is_none() && s.clip.external()).count();
+        let slow = p.slots.iter().filter(|s| s.visible && s.proxy.is_none()).count();
+        egui::Window::new("輸出 MP4").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0., 0.]).show(ctx, |ui| {
+            ui.label("用現在的視角、螢幕開關和機關高度輸出。先轉好角度再按開始。");
+            ui.horizontal(|ui| { ui.label("尺寸"); for (i, s) in export::SIZES.iter().enumerate() { ui.selectable_value(&mut self.out.1, i, s.0); } });
+            ui.horizontal(|ui| {
+                ui.label("範圍");
+                let mut part = self.out.2.is_some();
+                ui.selectable_value(&mut part, false, "整首");
+                ui.selectable_value(&mut part, true, "只要一段");
+                if part != self.out.2.is_some() { self.out.2 = part.then_some((0, total)) }
+            });
+            if let Some((a, b)) = &mut self.out.2 {
+                *b = (*b).min(total);
+                *a = (*a).min(b.saturating_sub(1));
+                ui.horizontal(|ui| {
+                    if ui.button("起點設為目前位置").clicked() { *a = now; if *b <= now { *b = total } }
+                    if ui.button("終點設為目前位置").clicked() { *b = now + 1; if *a >= *b { *a = 0 } }
+                });
+                ui.monospace(format!("{} ～ {}", timecode(*a, fps), timecode(*b - 1, fps)));
+            }
+            ui.label(match self.listen.filter(|_| self.music.is_some() || self.loading.is_some()) { Some(i) => format!("聲音　{}", self.song.clips[i].path.file_name().unwrap_or_default().to_string_lossy()), None => "聲音　無（下方「音樂」可以選）".into() });
+            if blank > 0 { ui.colored_label(AMBER, format!("有 {blank} 支影片還沒有順播檔，輸出時會是黑的。請先按「檢查整首＋產生順播檔」")); }
+            else if slow > 0 { ui.weak("還沒有順播檔的影片會直接讀原始檔，輸出會比較久。"); }
+            if !self.out.3.is_empty() { ui.colored_label(BLUE, &self.out.3); }
+            if self.loading.is_some() { ui.weak("聲音載入中，載入完就能開始"); }
+            go = ui.add_enabled(self.loading.is_none(), egui::Button::new(RichText::new("開始輸出").strong())).clicked();
+        });
+        self.out.0 = open;
+        if !go { return }
+        let view = if self.flat { "平面" } else { "舞台" };
+        let name: String = format!("{}_{view}.mp4", self.song_id).chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+        // HAP_STAGE_EXPORT：自動測試用，不開存檔視窗
+        let Some(path) = std::env::var_os("HAP_STAGE_EXPORT").map(PathBuf::from).or_else(|| rfd::FileDialog::new().add_filter("MP4", &["mp4"]).set_file_name(name).save_file()) else { return };
+        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) { path } else { PathBuf::from(format!("{}.mp4", path.display())) };
+        let (_, w, h) = export::SIZES[self.out.1];
+        let aspect = w as f32 / h as f32;
+        let mut vp = if self.flat { view::flat_matrix(view::flat_layout(&self.stage.screens).1, aspect) } else { self.cam.matrix(aspect) };
+        // 視窗比 16:9 寬時縮小一點，視窗裡看得到的都會在影片裡
+        let k = (aspect / self.canvas_aspect).min(1.);
+        if !self.flat { for c in 0..4 { vp[c * 4] *= k; vp[c * 4 + 1] *= k } }
+        let range = self.out.2.unwrap_or((0, total));
+        self.export = Some(export::Export::start(path, (w, h), vp, range, fps, self.music.clone()));
+        let p = self.player.as_mut().unwrap();
+        p.play(false);
+        p.exporting = true;
+        p.refresh();
+        if let Ok(s) = &self.speaker { s.run(false) }
+    }
+
+    /// 每次重畫推進一格
+    fn export_step(&mut self, ctx: &egui::Context) -> Vec<(usize, Arc<player::Picture>)> {
+        let (Some(x), Some(p)) = (self.export.as_mut(), self.player.as_mut()) else { return vec![] };
+        ctx.request_repaint();
+        if let Some(r) = x.result() {
+            self.out.3 = match r { Ok(()) => format!("已存成 {}", x.path.display()), Err(e) => e };
+            self.out.0 = true;
+            p.exporting = false;
+            p.seek(x.from);
+            self.export = None;
+            return vec![];
+        }
+        let taken = x.taken.load(Relaxed) + x.from;
+        if x.asked {
+            // 視窗縮到最小時不會重畫，那一格要重來
+            if taken > x.next { x.next = taken } else { p.refresh() }
+            x.asked = false;
+        }
+        if x.next >= x.to { x.close(); return vec![] }
+        if x.busy() { ctx.request_repaint_after(std::time::Duration::from_millis(4)); return vec![] }
+        p.target = x.next;
+        let up = p.tick(0., None);
+        if p.shown == Some(x.next) { self.shot = x.shot(); x.asked = self.shot.is_some() }
+        up
+    }
+
+    fn export_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(x) = self.export.as_mut() else { return };
+        let (k, t) = (x.progress(), x.began.elapsed().as_secs_f32());
+        ui.horizontal(|ui| {
+            if ui.button("取消輸出").clicked() { x.cancel() }
+            let left = if k > 0.02 { format!("　還要約 {}", clock((t / k * (1. - k)) as u64)) } else { String::new() };
+            ui.add(egui::ProgressBar::new(k).text(format!("輸出 MP4　{} / {} 格{left}", x.next - x.from, x.to - x.from)));
+        });
+    }
+}
+
+fn clock(s: u64) -> String { if s < 60 { format!("{s} 秒") } else { format!("{} 分 {} 秒", s / 60, s % 60) } }
