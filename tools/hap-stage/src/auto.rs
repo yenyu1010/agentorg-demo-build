@@ -869,22 +869,22 @@ pub fn run(name: &str, fps: f64, pieces: Vec<Piece>, images: &[PathBuf], book: &
     if outs.is_empty() { return Err("沒有 output 圖".into()) }
     let (mut input, mut outs) = (input, outs);
     let (mut k, mut spots) = (1., vec![None; outs.len()]);
-    // 一張 output 裡塞了好幾面屏時，先切開再找，整張拿去找是找不到的
+    // 一張 output 裡塞了好幾面屏：整張拿去 input 裡找不到，要切開才找得到。
+    // 每張都是同樣大小的畫布時多半是這種，先切開試；不然先整張找，找不到再切
     let mut cells = if pieces.is_empty() { vec![] } else { crate::canvas::cells(&outs) };
-    let many = (0..outs.len()).filter(|&i| cells.iter().filter(|c| c.0 == i).count() > 1).count();
+    let many = |i: usize| cells.iter().filter(|c| c.0 == i).count() > 1;
+    let canvas = outs.iter().all(|o| (o.w, o.h) == (outs[0].w, outs[0].h));
+    if (0..outs.len()).filter(|&i| many(i)).count() * 2 < outs.len() || (!canvas && input.is_none()) { cells.clear() }
+    let whole = |step: &dyn Fn(String)| { step("在 input 裡找每張 output 的位置".into()); locate(input.as_ref().unwrap(), &outs) };
     let mut inside = vec![None; cells.len()];
-    if many * 2 < outs.len().max(1) { cells.clear() }
+    if input.is_some() && (cells.is_empty() || !canvas) { (k, spots) = whole(step); if spots.iter().flatten().count() * 2 > outs.len() { cells.clear() } }
     if let Some(i) = input.as_ref().filter(|_| !cells.is_empty()) {
         step("在 input 裡找每面屏的位置".into());
         inside = crate::canvas::spots(i, &outs, &cells);
-        if inside.iter().flatten().count() * 2 < cells.len() { cells.clear() }
+        if inside.iter().flatten().count() * 2 < cells.len() { cells.clear(); if canvas { (k, spots) = whole(step) } }
     }
-    if let Some(i) = input.as_ref().filter(|_| cells.is_empty()) {
-        step("在 input 裡找每張 output 的位置".into());
-        (k, spots) = locate(i, &outs);
-        // 檔名沒寫 input，裡面又找不到其他圖：它其實是最大的那張 output
-        if !named(i) && spots.iter().flatten().count() * 2 < outs.len() { outs.push(input.take().unwrap()); spots = vec![None; outs.len()]; k = 1. }
-    }
+    // 檔名沒寫 input，裡面又找不到其他圖：它其實是最大的那張 output
+    if input.as_ref().is_some_and(|i| cells.is_empty() && !named(i)) && spots.iter().flatten().count() * 2 < outs.len() { outs.push(input.take().unwrap()); spots = vec![None; outs.len()]; k = 1. }
     let names = short_names(&outs.iter().map(|o| o.path.as_path()).collect::<Vec<_>>());
     step("比對模型".into());
     let mut stage = Stage { name: name.into(), fps, ..Default::default() };

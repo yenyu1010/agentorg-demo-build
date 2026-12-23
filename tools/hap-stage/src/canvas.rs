@@ -116,7 +116,12 @@ fn label(outs: &[Pic], cells: &[(usize, [usize; 4])], book: &Manual, step: &dyn 
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((o, r)) = cells.get(i) else { return v };
-                v.push((i, ai::reader().and_then(|a| a.read(&crop(&outs[*o], *r)).ok()).unwrap_or_default()));
+                let pic = crop(&outs[*o], *r);
+                let read = |long: f32| ai::reader().and_then(|a| a.read(&pic, long).ok()).unwrap_or_default();
+                let mut t = read(960.);
+                // 特別大的字，縮小一點反而認得出來
+                if !t.iter().any(|x| x.sure > 0.5 && has_letter(&x.text) && x.at[3] - x.at[1] > 0.08 * r[3] as f32) { t.extend(read(480.)) }
+                v.push((i, t));
             }
         })).collect();
         h.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
@@ -124,6 +129,12 @@ fn label(outs: &[Pic], cells: &[(usize, [usize; 4])], book: &Manual, step: &dyn 
     texts.sort_by_key(|t| t.0);
     if texts.len() < cells.len() { texts = (0..cells.len()).map(|i| (i, vec![])).collect() }
     let texts: Vec<Vec<ai::Text>> = texts.into_iter().map(|t| t.1).collect();
+    // 小模型偶爾會漏掉連字號（LIFTE）：同場別面屏有 LIFT-A 的寫法，就照那個補
+    let stems: std::collections::HashSet<String> = texts.iter().flatten().filter_map(|t| t.text.rsplit_once('-').filter(|x| has_letter(x.0) && (1..=2).contains(&x.1.chars().count())).map(|x| x.0.to_string())).collect();
+    let mut texts = texts;
+    for t in texts.iter_mut().flatten() {
+        if let Some(s) = stems.iter().find(|s| t.text.strip_prefix(s.as_str()).is_some_and(|r| (1..=2).contains(&r.chars().count()) && r.chars().all(|c| c.is_alphanumeric()))) { t.text.insert(s.len(), '-') }
+    }
     let tidy = |s: &str| s.to_uppercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
     // 每面屏都有的字是公司標誌之類，不是屏名
     let mut often: HashMap<String, usize> = HashMap::new();
@@ -364,13 +375,16 @@ impl Decks {
                 } }
             }
             // 從每個格子往外走 48 個方向；大多數方向在同樣距離碰到邊，就是圓形
-            let ray = |x: f32, y: f32| -> Vec<f32> {
-                (0..48).map(|k| { let (s, c) = (k as f32 / 48. * std::f32::consts::TAU).sin_cos(); let mut r = 0.; loop { let (a, b) = (x + c * r, y + s * r); if a < 0. || b < 0. || a >= w as f32 || b >= h as f32 || !on[b as usize * w + a as usize] { return r } r += 0.5 } }).collect()
+            let ray = |x: f32, y: f32, n: usize| -> Vec<f32> {
+                (0..n).map(|k| { let (s, c) = (k as f32 / n as f32 * std::f32::consts::TAU).sin_cos(); let mut r = 0.; loop { let (a, b) = (x + c * r, y + s * r); if a < 0. || b < 0. || a >= w as f32 || b >= h as f32 || !on[b as usize * w + a as usize] { return r } r += 0.5 } }).collect()
             };
             let near = (0.4 / C) as usize;
             for gy in (0..h).step_by(near / 2) { for gx in (0..w).step_by(near / 2) {
                 if !on[gy * w + gx] { continue }
-                let r = ray(gx as f32 + 0.5, gy as f32 + 0.5);
+                // 先看 8 個方向，明顯不圓的跳過
+                let q = ray(gx as f32 + 0.5, gy as f32 + 0.5, 8);
+                if q.iter().filter(|a| q.iter().filter(|b| (*a - *b).abs() < 0.12 * **a).count() >= 5).count() < 5 { continue }
+                let r = ray(gx as f32 + 0.5, gy as f32 + 0.5, 48);
                 let mut s = r.clone();
                 s.sort_by(f32::total_cmp);
                 let m = s[s.len() / 2];
@@ -454,6 +468,12 @@ pub fn run(mut stage: Stage, pieces: Vec<Piece>, spots: Vec<Option<auto::Spot>>,
         }
     }
 
+    // 同一塊有兩份（不同材質重疊）時，沒用到的那份會擋在前面，拿掉
+    let bound = |q: &Piece| q.vertices.chunks_exact(5).fold(([f32::MAX; 3], [f32::MIN; 3]), |b, q| ([0, 1, 2].map(|k| b.0[k].min(q[k])), [0, 1, 2].map(|k| b.1[k].max(q[k]))));
+    let mine: Vec<_> = (0..pieces.len()).filter(|&i| used[i]).map(|i| bound(&pieces[i])).collect();
+    let twin: Vec<bool> = pieces.iter().enumerate().map(|(i, q)| { let b = bound(q); !used[i] && mine.iter().any(|m| (0..3).all(|k| b.0[k] > m.0[k] - 0.06 && b.1[k] < m.1[k] + 0.06)) }).collect();
+    for (u, t) in used.iter_mut().zip(twin) { *u |= t }
+
     // --- 升降台與其他水平的屏 ---
     let list = slabs(&pieces);
     let mut rest: Vec<usize> = (0..p.len()).filter(|&i| state[i].0 == Sure::No && p[i].role != Some(Role::Wall)).collect();
@@ -519,7 +539,8 @@ pub fn run(mut stage: Stage, pieces: Vec<Piece>, spots: Vec<Option<auto::Spot>>,
         let base = Piece { name: p[i].name.clone(), screen: p[i].out as i32, mapped: true, ..Default::default() };
         // input 裡沒有、也看不出用途的（燈條、花車的編號圖等），不亂猜
         let stray = known && p[i].spot.is_none() && p[i].role.is_none();
-        if !stray && !taken && p[i].role != Some(Role::Wall) {
+        if stray { state[i] = (Sure::Check, "input 和模型裡都沒有這塊，沒放上舞台（「平面」畫面看得到）".into()); continue }
+        if !taken && p[i].role != Some(Role::Wall) {
             if let Some((c, r)) = deck.round(w.min(h) / 2.).filter(|_| p[i].role != Some(Role::Lift)) {
                 // 四個角超出圓形的部分裁掉
                 let edge: Vec<[f32; 5]> = (0..96).map(|k| {
@@ -545,14 +566,14 @@ pub fn run(mut stage: Stage, pieces: Vec<Piece>, spots: Vec<Option<auto::Spot>>,
         let r = [p[i].r[0] * k[0], p[i].r[1] * k[1], p[i].r[2] * k[0], p[i].r[3] * k[1]].map(|x| x.round() as u32);
         new.push(Piece { size: Some([w, h]), at: [aside + w / 2., floor + h / 2., 0.], rect: Some(r), ..base });
         aside += w + 1.;
-        state[i] = (Sure::No, if stray { "input 和模型裡都沒有這塊，先放在舞台右邊；不是屏的話可以刪掉" } else { "模型裡找不到，先放在舞台右邊，請移到正確位置" }.into());
+        state[i] = (Sure::No, "模型裡找不到，先放在舞台右邊，請移到正確位置".into());
     }
 
     // --- 其他零件：台體當佈景，小東西合成一個，不顯示 ---
     let spare: std::collections::HashSet<usize> = list.iter().map(|s| s.piece).collect();
     let (mut small, mut n) = (vec![], 0);
     for (i, q) in pieces.into_iter().enumerate() {
-        if used[i] { continue }
+        if used[i] || area(&q) < 0.3 { continue } // 螺絲、琴鍵之類的碎件不留，場次檔才不會太大
         let low = q.vertices.iter().skip(1).step_by(5).copied().fold(f32::MAX, f32::min);
         if area(&q) > 5. && low < wall_top && !spare.contains(&i) { new.push(Piece { show: true, ..q }) } else { small.extend(q.vertices); n += 1 }
     }
@@ -576,4 +597,50 @@ pub fn run(mut stage: Stage, pieces: Vec<Piece>, spots: Vec<Option<auto::Spot>>,
     if !extra.is_empty() && extra.len() < 12 { note += &format!("。說明書有、圖上沒有：{}", extra.join("、")) }
     let guides = outs.into_iter().map(auto::guide).collect();
     Ok(Outcome { stage, found, guides, note })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat(o: V3, r: V3, d: V3, name: &str) -> Piece {
+        let mut v = vec![];
+        for (a, b) in [(0., 0.), (0., 1.), (1., 1.), (0., 0.), (1., 1.), (1., 0.)] { v.extend([0, 1, 2].map(|k| o[k] + r[k] * a + d[k] * b)); v.extend([a, b]) }
+        Piece { name: name.into(), mapped: true, vertices: v, ..Default::default() }
+    }
+
+    /// 一張畫布裡有左右兩面相鄰的牆與一塊地台，旁邊有標註文字；圖上沒有屏名
+    #[test]
+    fn unpacks_a_canvas() {
+        let dir = std::env::temp_dir().join(format!("canvas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 有色框的棋盤格
+        let tile = |x: u32, y: u32, w: u32, h: u32, frame: [u8; 3], c: [u8; 3]| if x < 5 || y < 5 || x + 5 >= w || y + 5 >= h { frame } else if (x / 40 + y / 40) % 2 == 0 { c } else { c.map(|v| v / 3) };
+        let left = |x, y| tile(x, y, 600, 400, [250, 240, 60], [90, 60, 200]);
+        let right = |x, y| tile(x, y, 400, 400, [40, 200, 220], [200, 80, 40]);
+        let deck = |x, y| tile(x, y, 300, 200, [240, 90, 200], [60, 180, 90]);
+        let save = |n: &str, w, h, f: &dyn Fn(u32, u32) -> [u8; 3]| { let p = dir.join(n); image::RgbImage::from_fn(w, h, |x, y| image::Rgb(f(x, y))).save(&p).unwrap(); p };
+        let files = vec![
+            save("a_out-1.png", 1200, 800, &|x, y| match (x, y) { (0..600, 0..400) => left(x, y), (602..1002, 0..400) => right(x - 602, y), (100..400, 600..800) => deck(x - 100, y - 600), (700..720, 500..510) => [255; 3], _ => [0; 3] }),
+            save("a_input.png", 1300, 900, &|x, y| match (x, y) { (0..600, 0..400) => left(x, y), (602..1002, 0..400) => right(x - 602, y), (300..600, 500..700) => deck(x - 300, y - 500), _ => [0; 3] }),
+        ];
+        // 每像素 1 公分；左牆由上下兩片組成，地台畫在舞台底下
+        let pieces = vec![
+            flat([1., 3., -2.], [4., 0., 0.], [0., -4., 0.], "x1"), flat([-5., 3., -2.], [6., 0., 0.], [0., -2., 0.], "x2"), flat([-5., 1., -2.], [6., 0., 0.], [0., -2., 0.], "x3"),
+            flat([-2., -2., 0.], [3., 0., 0.], [0., 0., 2.], "x4"), flat([-8., -1., -3.], [16., 0., 0.], [0., 0., 8.], "x5"),
+        ];
+        let r = auto::run("t", 30., pieces, &files, &Manual::default(), &|_| {}).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r.stage.screens.len(), 1);
+        let on: Vec<&Piece> = r.stage.pieces.iter().filter(|p| p.screen == 0).collect();
+        assert_eq!(on.len(), 4);
+        // 每個空間位置對到畫布上的哪個像素
+        let px = |p: V3| { let q = on.iter().flat_map(|q| q.vertices.chunks_exact(5)).min_by(|a, b| { let d = |q: &[f32]| { let e = sub(at(q), p); dot(e, e) }; d(a).total_cmp(&d(b)) }).unwrap(); [q[3] * 1200., q[4] * 800.] };
+        let near = |a: [f32; 2], b: [f32; 2]| assert!((a[0] - b[0]).abs() < 4. && (a[1] - b[1]).abs() < 4., "{a:?} {b:?}");
+        near(px([-5., 3., -2.]), [0., 0.]);
+        near(px([-5., -1., -2.]), [0., 400.]);
+        near(px([5., 3., -2.]), [1002., 0.]);
+        near(px([-2., -0.97, 0.]), [100., 600.]); // 移到台面上，後方是圖的上緣
+        near(px([1., -0.97, 2.]), [400., 800.]);
+    }
 }

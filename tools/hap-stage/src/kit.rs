@@ -91,6 +91,8 @@ impl App {
                     self.kit = Kit::default();
                     let mut e = editor::Editor::new(&self.stage);
                     e.found = o.found.into_iter().map(|f| (self.stage.screens[f.screen].id.clone(), (f.screen, f.sure, f.text))).collect();
+                    // 樂器、喇叭會擋住屏，先藏起來
+                    e.hidden = self.stage.pieces.iter().enumerate().filter(|(_, p)| p.name.starts_with("其他零件")).map(|x| x.0).collect();
                     e.guide = true;
                     e.aim = Some(false);
                     e.note = format!("{}。已存成「{}」", o.note, path.file_stem().unwrap_or_default().to_string_lossy());

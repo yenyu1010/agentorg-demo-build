@@ -49,6 +49,14 @@ MP4 的重複格因為有損壓縮不會完全相同，改以「變化量遠小�
 
 沒有 input 也能做，只是外形相同的螢幕改靠名稱分辨。沒有模型時，照 input 排成平面。限制：output 圖要是最後的像素尺寸，螢幕以外要透明或單一灰階底色。
 
+一張 output 裡塞了好幾面屏也可以（例如 3840×2160 裡有主屏加升降台）：
+- 依框線與間隔切成一面一面，內建的認字模型讀出屏名與像素尺寸。圖是縮圖時，影片尺寸照圖上寫的換算
+- PDF 說明書一起丟，會讀「屏名（L/R）：說明」這種列表，知道哪些是主屏、升降台、地屏，以及升降高度與格數；屏名認錯一兩個字會照說明書更正
+- 牆面照 input 由左到右的順序與寬度分配；升降台對到模型的水平零件，標明含側面的，左右兩段往下折；模型沒有的地屏補在圓形台面中央
+- 模型與圖的尺寸差很多、說明書與 input 比例不同時會提醒
+
+全部在本機執行，不連網路。認字模型是 PaddleOCR PP-OCRv3 mobile（13 MB），編譯前先跑 `bash models/fetch.sh`；沒有也能編譯，只是不認字。
+
 ### 手動設定
 1. 新增場次，匯入 FBX／OBJ 模型（拖進視窗後按「只把模型匯入目前場次」）。物件名稱帶像素尺寸（`main_1920x1080`）會自動建成螢幕；沒有模型可用「加長方形螢幕」
 2. 螢幕：名稱、像素、檔名關鍵字、貼圖方向。畫面上的箭頭朝向影片上方
@@ -65,7 +73,8 @@ MP4 的重複格因為有損壓縮不會完全相同，改以「變化量遠小�
 
 ## 命令列
 - `hap-stage --check 資料夾`：列出問題，有錯誤時結束代碼為 1
-- `hap-stage --auto 輸出.json 模型 圖片…`：不開視窗跑一次自動設定（含自動分機關），環境變數 `HAP_AUTO_LOG=1` 會列出候選與分數
+- `hap-stage --auto 輸出.json 模型 圖片… 說明書.pdf`：不開視窗跑一次自動設定（含自動分機關），環境變數 `HAP_AUTO_LOG=1` 會列出候選與分數
+- `hap-stage --read 圖片或 PDF…`：列出認到的字、說明書的解讀結果
 - `hap-stage --bench 資料夾`：測試硬碟讀取加解壓的極限速度
 
 ## 舞台檔格式
@@ -77,4 +86,4 @@ MP4 的重複格因為有損壓縮不會完全相同，改以「變化量遠小�
 精簡版 ffmpeg（只解 H.264、H.265、DXV）：FFmpeg 7.1.1，`--disable-everything --disable-autodetect --disable-network --enable-decoder=h264,hevc,dxv --enable-demuxer=mov --enable-parser=h264,hevc --enable-encoder=rawvideo --enable-muxer=rawvideo --enable-protocol=file,pipe --enable-filter=scale,format,null,setparams`。
 
 ## 授權
-`src/dxv.rs` 移植自 FFmpeg，採 LGPL 2.1 以上。隨附的 `ffmpeg` 同為 LGPL 2.1 以上。MP4 輸出使用 OpenH264（BSD 2-Clause）與 Fraunhofer FDK AAC（自有授權），散布時要附上兩者的授權文字。
+`src/dxv.rs` 移植自 FFmpeg，採 LGPL 2.1 以上。隨附的 `ffmpeg` 同為 LGPL 2.1 以上。MP4 輸出使用 OpenH264（BSD 2-Clause）與 Fraunhofer FDK AAC（自有授權），散布時要附上兩者的授權文字。認字模型為 Apache-2.0。

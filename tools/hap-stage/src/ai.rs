@@ -42,10 +42,10 @@ fn tensor(p: &image::RgbImage, mean: [f32; 3], std: [f32; 3]) -> NdTensor<f32, 4
 }
 
 impl Reader {
-    pub fn read(&self, pic: &image::RgbImage) -> Res<Vec<Text>> {
+    pub fn read(&self, pic: &image::RgbImage, long: f32) -> Res<Vec<Text>> {
         use image::imageops::{crop_imm, resize, FilterType::Triangle};
-        // 長邊約 960；太小的字認不出來，所以小圖放大
-        let k = 960. / pic.width().max(pic.height()) as f32;
+        // 太小的字認不出來，所以小圖放大到長邊 long（一般 960）
+        let k = long / pic.width().max(pic.height()) as f32;
         let side = |x: u32| ((x as f32 * k / 32.).round() as u32).max(1) * 32;
         let (w, h) = (side(pic.width()), side(pic.height()));
         let (_, map) = infer(&self.det, tensor(&resize(pic, w, h, Triangle), [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]))?;
@@ -53,7 +53,12 @@ impl Reader {
         if map.len() != w * h { return Err("認字失敗".into()) }
         let (sx, sy) = (pic.width() as f32 / w as f32, pic.height() as f32 / h as f32);
         let mut out = vec![];
-        for b in crate::auto::blobs(w, h, |i| map[i] > 0.3) {
+        // 屏名和尺寸是大字；圖上字很多時，太小的略過
+        let mut all = crate::auto::blobs(w, h, |i| map[i] > 0.3);
+        let tall = |b: &Vec<usize>| b.iter().max().unwrap() / w - b.iter().min().unwrap() / w;
+        all.sort_by_key(|b| std::cmp::Reverse(tall(b)));
+        all.truncate(14);
+        for b in all {
             if b.len() < 24 || b.iter().map(|&i| map[i]).sum::<f32>() / (b.len() as f32) < 0.5 { continue }
             let r = b.iter().fold([w, h, 0, 0], |r, &i| [r[0].min(i % w), r[1].min(i / w), r[2].max(i % w + 1), r[3].max(i / w + 1)]);
             let (bw, bh) = ((r[2] - r[0]) as f32, (r[3] - r[1]) as f32);

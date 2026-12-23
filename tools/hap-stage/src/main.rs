@@ -889,7 +889,7 @@ fn main() -> eframe::Result {
             println!("== {}", p.display());
             if p.extension().is_some_and(|e| e == "pdf") { println!("{:#?}", manual::load(p)); continue }
             let t = std::time::Instant::now();
-            for t in ai::reader().unwrap().read(&image::open(p).unwrap().to_rgb8()).unwrap() { println!("{:.2} {:?} {:?}", t.sure, t.text, t.at.map(|x| x as i32)) }
+            for t in ai::reader().unwrap().read(&image::open(p).unwrap().to_rgb8(), 960.).unwrap() { println!("{:.2} {:?} {:?}", t.sure, t.text, t.at.map(|x| x as i32)) }
             println!("{:?}", t.elapsed());
         }
         return Ok(());

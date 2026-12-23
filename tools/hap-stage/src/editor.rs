@@ -48,7 +48,7 @@ pub struct Editor {
     pub posed: Vec<Vec<f32>>,
     pub views: Vec<crate::stage::View>, // 依目前修改算出的視角
     sel: BTreeSet<usize>,
-    hidden: BTreeSet<usize>, // 暫時不看的零件
+    pub hidden: BTreeSet<usize>, // 暫時不看的零件
     pub aim: Option<bool>, // 鏡頭要對準：true 選取的，false 全部
     tab: Tab,
     screen: Option<usize>,
