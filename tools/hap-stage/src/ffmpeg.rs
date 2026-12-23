@@ -42,9 +42,9 @@ impl Reader {
         if one.is_none() { cmd.args(["-err_detect", "explode"]); }
         cmd.arg("-i").arg(&c.path).args(["-map", "0:v:0", "-fps_mode", "passthrough"]);
         if one.is_some() { cmd.args(["-frames:v", "1"]); } else { cmd.args(["-stats_enc_pre", "pipe:2", "-stats_enc_pre_fmt", "T={t}"]).stderr(Stdio::piped()); }
-        // DXV 的 YCoCg 不經 ffmpeg 轉色，自己換算才正確
+        // DXV 的 YCoCg 不經 ffmpeg 轉色，自己換算。swscale 不接受 ycgco 標籤，先改標成 bt709（只改標籤，數值不變）
         let vf = match c.kind {
-            Kind::DxvHq => format!("scale={w}:{h}:flags=area,format=yuva444p"),
+            Kind::DxvHq => format!("setparams=colorspace=bt709:range=tv,scale={w}:{h}:flags=area,format=yuva444p"),
             _ => format!("scale={w}:{h}:flags=area:in_color_matrix=bt709,format=rgba"),
         };
         let mut child = cmd.args(["-vf", &vf, "-f", "rawvideo", "-"]).stdout(Stdio::piped()).spawn().map_err(|e| format!("ffmpeg 無法執行：{e}"))?;
