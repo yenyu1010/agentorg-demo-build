@@ -1,19 +1,51 @@
 //! 3D 舞台與平面檢視的繪製（OpenGL）。HAP 材質直接交給顯示卡，不經 CPU 還原。
 use crate::hap::Tex;
 use crate::player::Picture;
-use crate::stage::Screen;
+use crate::stage::{Screen, View};
 use glow::HasContext;
 use std::sync::Arc;
 
 pub type M4 = [f32; 16]; // column-major
 pub type V3 = [f32; 3];
-fn dot(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+pub fn dot(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
 pub fn mad(a: V3, b: V3, k: f32) -> V3 { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
+
+pub fn add(a: V3, b: V3) -> V3 { mad(a, b, 1.) }
+pub fn sub(a: V3, b: V3) -> V3 { mad(a, b, -1.) }
+pub fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+pub fn norm(a: V3) -> V3 { let l = dot(a, a).sqrt(); if l > 1e-12 { a.map(|x| x / l) } else { [0.; 3] } }
+
+/// 射線打到的最近零件
+pub fn pick(pieces: &[Vec<f32>], eye: V3, dir: V3, on: impl Fn(usize) -> bool) -> Option<usize> {
+    let mut best = (f32::MAX, None);
+    for (i, v) in pieces.iter().enumerate().filter(|x| on(x.0)) {
+        for t in v.chunks_exact(15) {
+            let a = [t[0], t[1], t[2]];
+            let (e, f) = (sub([t[5], t[6], t[7]], a), sub([t[10], t[11], t[12]], a));
+            let h = cross(dir, f);
+            let d = dot(e, h);
+            if d.abs() < 1e-9 { continue }
+            let s = sub(eye, a);
+            let (u, q) = (dot(s, h) / d, cross(s, e));
+            let (w, z) = (dot(dir, q) / d, dot(f, q) / d);
+            // 重疊的面（例如地屏與貼在上面的佈景）取先出現的
+            if u >= 0. && w >= 0. && u + w <= 1. && z > 0. && z < best.0 - 1e-3 { best = (z, Some(i)) }
+        }
+    }
+    best.1
+}
 
 #[derive(Clone, Copy)]
 pub struct Camera { pub yaw: f32, pub pitch: f32, pub dist: f32, pub at: V3 }
 
 impl Camera {
+    pub fn of(v: &View) -> Camera { Camera { yaw: v.yaw, pitch: v.pitch, dist: v.dist, at: v.at } }
+    pub fn view(&self, name: &str) -> View { View { name: name.into(), yaw: self.yaw, pitch: self.pitch, dist: self.dist, at: self.at } }
+    /// 畫面上一點（0–1）的射線
+    pub fn ray(&self, x: f32, y: f32, aspect: f32) -> (V3, V3) {
+        let ((r, u, b), k) = (self.axes(), 20f32.to_radians().tan());
+        (mad(self.at, b, self.dist), norm(mad(mad(b.map(|v| -v), r, (x * 2. - 1.) * k * aspect), u, (1. - y * 2.) * k)))
+    }
     /// 回傳 (右, 上, 朝向鏡頭)
     pub fn axes(&self) -> (V3, V3, V3) {
         let ((sy, cy), (sp, cp)) = (self.yaw.to_radians().sin_cos(), self.pitch.to_radians().sin_cos());
@@ -22,7 +54,7 @@ impl Camera {
     pub fn matrix(&self, aspect: f32) -> M4 {
         let (r, u, b) = self.axes();
         let eye = mad(self.at, b, self.dist);
-        let (f, n, z) = (1. / 20f32.to_radians().tan(), 0.3, 600.);
+        let (f, n, z) = (1. / 20f32.to_radians().tan(), (self.dist * 0.006).clamp(0.02, 1.), (self.dist * 4.).max(600.));
         let (p, q) = ((z + n) / (n - z), 2. * z * n / (n - z));
         let mut m = [0.; 16];
         for i in 0..3 {
@@ -78,19 +110,33 @@ pub fn flat_matrix(size: [f32; 2], aspect: f32) -> M4 {
 }
 
 const VS: &str = "#version 330 core
-layout(location=0) in vec3 pos; layout(location=1) in vec2 tex; uniform mat4 vp; out vec2 uv;
-void main(){ uv=tex; gl_Position=vp*vec4(pos,1); }";
+layout(location=0) in vec3 pos; layout(location=1) in vec2 tex; uniform mat4 vp; out vec2 uv; out vec3 wp;
+void main(){ uv=tex; wp=pos; gl_Position=vp*vec4(pos,1); }";
 const FS: &str = "#version 330 core
-in vec2 uv; out vec4 o; uniform sampler2D a,b; uniform int mode; uniform vec2 crop; uniform vec3 tint; uniform float mixk; uniform vec4 color;
+in vec2 uv; in vec3 wp; out vec4 o; uniform sampler2D a,b; uniform int mode; uniform vec2 crop; uniform vec3 tint; uniform float mixk; uniform vec4 color;
 vec3 pick(vec2 p){
   p=clamp(p,vec2(0),vec2(1))*crop; vec4 t=textureLod(a,p,0.);
   if(mode==3||mode==4){ float s=t.z*255./8.+1.; float co=(t.x-.50196078)/s, cg=(t.y-.50196078)/s; t=vec4(t.w+co-cg,t.w+cg,t.w-co-cg,1); }
   if(mode==4) t.a=textureLod(b,p,0.).r;
+  if(mode==2) t.a=1.; // 顏色已乘過 Alpha
   if(mode==5) t=vec4(t.rrr,1);
   return clamp(t.rgb,0.,1.)*t.a;
 }
+float box(vec2 p, vec2 a, vec2 b){ return step(a.x,p.x)*step(p.x,b.x)*step(a.y,p.y)*step(p.y,b.y); }
+// 後台用的方向圖：上緣白線、左緣黃線、往上的箭頭與右上角的方塊
+vec3 chart(vec2 p, vec3 c){
+  c*=mod(floor(p.x*8.)+floor(p.y*8.),2.)<1.?1.:.72;
+  vec2 q=p-vec2(.5);
+  float a=step(abs(q.x),(q.y+.3)*.7)*step(-.3,q.y)*step(q.y,-.02)+box(p,vec2(.44,.48),vec2(.56,.8))+box(p,vec2(.8,.08),vec2(.92,.2));
+  c=mix(c,vec3(1),clamp(a,0.,1.));
+  if(p.x<.03) c=vec3(1,.85,.1);
+  if(p.y<.04) c=vec3(1);
+  return c;
+}
 void main(){
   if(mode==-1){ o=color; return; }
+  if(mode==-2){ vec3 n=normalize(cross(dFdx(wp),dFdy(wp))); o=vec4(color.rgb*(.55+.45*abs(dot(n,normalize(vec3(.4,.8,.5))))),1); return; }
+  if(mode==6){ o=vec4(gl_FrontFacing?mix(chart(uv,color.rgb),vec3(1,.45,.1),mixk):vec3(.1)+mixk*vec3(.4,.15,0),1); return; }
   if(!gl_FrontFacing){ o=vec4(vec3(.055),1); return; }
   vec3 c=vec3(.13,.135,.15);
   if(mode>0){
@@ -112,6 +158,7 @@ pub struct Renderer {
     flat: Vec<Mesh>,
     grid: Mesh,
     body: Mesh, // 升起的台身
+    edit: Vec<Mesh>, // 後台：每個零件
     tex: Vec<Vec<Texture>>,
     pub error: Option<String>,
     pub upload_ms: f32, // 最近一次換格的上傳時間
@@ -134,7 +181,9 @@ fn mesh(gl: &glow::Context, v: &[f32]) -> Mesh {
 }
 
 pub struct Item { pub on: bool, pub alert: bool }
-pub struct Scene { pub vp: M4, pub flat: bool, pub items: Vec<Item>, pub uploads: Vec<(usize, Arc<Picture>)>, pub clear: Vec<usize> }
+pub struct Scene { pub vp: M4, pub flat: bool, pub items: Vec<Item>, pub uploads: Vec<(usize, Arc<Picture>)>, pub clear: Vec<usize>, pub edit: Option<Vec<EditItem>> }
+/// 後台裡一個零件的畫法
+pub struct EditItem { pub on: bool, pub screen: i32, pub selected: bool, pub mark: bool }
 
 impl Renderer {
     pub fn new(gl: &glow::Context) -> Result<Renderer, String> {
@@ -157,7 +206,7 @@ impl Renderer {
                 let k = i as f32 * 5.;
                 for p in [[k, -60.], [k, 60.], [-60., k], [60., k]] { g.extend([p[0], 0., p[1], 0., 0.]) }
             }
-            Ok(Renderer { prog, solid: vec![], flat: vec![], grid: mesh(gl, &g), body: mesh(gl, &[]), tex: vec![], error: None, upload_ms: 0. })
+            Ok(Renderer { prog, solid: vec![], flat: vec![], grid: mesh(gl, &g), body: mesh(gl, &[]), edit: vec![], tex: vec![], error: None, upload_ms: 0. })
         }
     }
 
@@ -173,10 +222,15 @@ impl Renderer {
         self.tex = screens.iter().map(|_| vec![]).collect();
     }
 
-    pub fn set_pose(&mut self, gl: &glow::Context, screens: &[Screen], body: &[f32]) {
+    pub fn set_pose(&mut self, gl: &glow::Context, screens: &[Vec<f32>], body: &[f32]) {
         let old = std::mem::replace(&mut self.body, mesh(gl, body));
         for m in self.solid.drain(..).chain([old]) { unsafe { gl.delete_vertex_array(m.vao); gl.delete_buffer(m.buf) } }
-        self.solid = screens.iter().map(|s| mesh(gl, &s.vertices)).collect();
+        self.solid = screens.iter().map(|s| mesh(gl, s)).collect();
+    }
+
+    pub fn set_edit(&mut self, gl: &glow::Context, pieces: &[Vec<f32>]) {
+        for m in self.edit.drain(..) { unsafe { gl.delete_vertex_array(m.vao); gl.delete_buffer(m.buf) } }
+        self.edit = pieces.iter().map(|s| mesh(gl, s)).collect();
     }
 
     fn clear(&mut self, gl: &glow::Context, i: usize) {
@@ -189,11 +243,13 @@ impl Renderer {
         if !same { self.clear(gl, i) }
         for t in &mut self.tex[i] { t.crop = pic.crop }
         for (k, (kind, data)) in pic.planes.iter().enumerate() {
+            let pixels = *kind == Tex::Rgba;
             let fmt = match kind {
                 Tex::Dxt1 => glow::COMPRESSED_RGB_S3TC_DXT1_EXT,
-                Tex::Dxt5 | Tex::YCoCg => glow::COMPRESSED_RGBA_S3TC_DXT5_EXT,
+                Tex::Dxt5 | Tex::Dxt4 | Tex::YCoCg => glow::COMPRESSED_RGBA_S3TC_DXT5_EXT,
                 Tex::Alpha => glow::COMPRESSED_RED_RGTC1,
                 Tex::Bc7 => glow::COMPRESSED_RGBA_BPTC_UNORM,
+                Tex::Rgba => glow::RGBA8,
             };
             unsafe {
                 if !same {
@@ -202,11 +258,13 @@ impl Renderer {
                     for (p, v) in [(glow::TEXTURE_MIN_FILTER, glow::LINEAR), (glow::TEXTURE_MAG_FILTER, glow::LINEAR), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE), (glow::TEXTURE_MAX_LEVEL, 0)] {
                         gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
                     }
-                    gl.compressed_tex_image_2d(glow::TEXTURE_2D, 0, fmt as i32, w as i32, h as i32, 0, data.len() as i32, data);
+                    if pixels { gl.tex_image_2d(glow::TEXTURE_2D, 0, fmt as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(data))) }
+                    else { gl.compressed_tex_image_2d(glow::TEXTURE_2D, 0, fmt as i32, w as i32, h as i32, 0, data.len() as i32, data) }
                     self.tex[i].push(Texture { id, kind: *kind, size: (w, h), crop: pic.crop });
                 } else {
                     gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[i][k].id));
-                    gl.compressed_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, fmt, glow::CompressedPixelUnpackData::Slice(data));
+                    if pixels { gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(data))) }
+                    else { gl.compressed_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, w as i32, h as i32, fmt, glow::CompressedPixelUnpackData::Slice(data)) }
                 }
             }
         }
@@ -245,16 +303,28 @@ impl Renderer {
                 gl.uniform_4_f32(loc("color").as_ref(), 0.12, 0.13, 0.15, 1.);
                 gl.bind_vertex_array(Some(self.grid.vao));
                 gl.draw_arrays(glow::LINES, 0, self.grid.n);
-                gl.uniform_4_f32(loc("color").as_ref(), 0.075, 0.08, 0.095, 1.);
+                if s.edit.is_none() { gl.uniform_1_i32(mode.as_ref(), -2) }
+                gl.uniform_4_f32(loc("color").as_ref(), 0.1, 0.105, 0.125, 1.);
                 gl.bind_vertex_array(Some(self.body.vao));
-                gl.draw_arrays(glow::TRIANGLES, 0, self.body.n);
+                if s.edit.is_none() { gl.draw_arrays(glow::TRIANGLES, 0, self.body.n) }
             }
-            for (i, it) in s.items.iter().enumerate() {
+            for (m, it) in self.edit.iter().zip(s.edit.iter().flatten()) {
+                if m.n == 0 || !it.on { continue }
+                gl.uniform_1_i32(mode.as_ref(), if it.screen >= 0 { 6 } else { -2 });
+                let h = it.screen as f32 * 0.38;
+                let c = [0., 0.33, 0.67].map(|k| 0.32 + 0.24 * ((h + k) * std::f32::consts::TAU).cos());
+                let c = if it.screen >= 0 { c } else if it.selected { [1., 0.45, 0.1] } else if it.mark { [0.6, 0.35, 0.15] } else { [0.42, 0.44, 0.5] };
+                gl.uniform_4_f32(loc("color").as_ref(), c[0], c[1], c[2], 1.);
+                gl.uniform_1_f32(mixk.as_ref(), if it.selected { 0.65 } else if it.mark { 0.3 } else { 0. });
+                gl.bind_vertex_array(Some(m.vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, m.n);
+            }
+            for (i, it) in s.items.iter().enumerate().filter(|_| s.edit.is_none()) {
                 let m = if s.flat { &self.flat[i] } else { &self.solid[i] };
                 if m.n == 0 { continue }
                 let t = &self.tex[i];
                 let id = if !it.on || t.is_empty() { 0 } else if t.len() > 1 { 4 } else {
-                    match t[0].kind { Tex::YCoCg => 3, Tex::Alpha => 5, _ => 1 }
+                    match t[0].kind { Tex::YCoCg => 3, Tex::Alpha => 5, Tex::Dxt4 => 2, _ => 1 }
                 };
                 gl.uniform_1_i32(mode.as_ref(), id);
                 let k = t.first().map_or((1., 1.), |t| t.crop);

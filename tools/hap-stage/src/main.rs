@@ -1,5 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod check;
+mod dxv;
+mod editor;
+mod ffmpeg;
 mod hap;
 mod library;
 mod player;
@@ -19,6 +22,7 @@ use view::{Camera, Item, Renderer, Scene};
 
 const RED: Color32 = Color32::from_rgb(255, 92, 92);
 const AMBER: Color32 = Color32::from_rgb(255, 184, 77);
+const BLUE: Color32 = Color32::from_rgb(120, 190, 255);
 const GREEN: Color32 = Color32::from_rgb(110, 210, 130);
 
 fn threads() -> usize { std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 16) }
@@ -29,11 +33,11 @@ fn timecode(n: usize, fps: f64) -> String {
     format!("{:02}:{:02}:{:02}:{f:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// 展開資料夾（一層），只留 .mov
+/// 展開資料夾（一層），只留影片
 fn movs(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = paths.iter().flat_map(|p| {
         if p.is_dir() { std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect() } else { vec![p.clone()] }
-    }).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov")) && !p.file_name().unwrap().to_string_lossy().starts_with("._")).collect();
+    }).filter(|p| p.extension().is_some_and(|e| ["mov", "mp4", "m4v"].iter().any(|x| e.eq_ignore_ascii_case(x))) && !p.file_name().unwrap().to_string_lossy().starts_with("._")).collect();
     v.sort();
     v
 }
@@ -51,6 +55,7 @@ impl Song {
                 Err(e) => s.errors.push(format!("{}：{e}", f.file_name().unwrap_or_default().to_string_lossy())),
             }
         }
+        if s.clips.iter().any(|c| c.external()) && !ffmpeg::ready() { s.errors.push("找不到 ffmpeg，無法播放 MP4 和高畫質 DXV。請把它和程式放在同一個資料夾".into()) }
         for (i, c) in s.clips.iter().enumerate() {
             let name = c.path.file_name().unwrap_or_default().to_string_lossy();
             match stage.match_clip(c) {
@@ -91,7 +96,13 @@ struct App {
     stage: Stage,
     stage_new: bool,
     lifts: Vec<f32>, // 每座升降台目前的高度（公尺）
-    posed: Vec<stage::Screen>, // 升降後的螢幕位置
+    posed: Vec<Vec<f32>>, // 機關移動後每面螢幕的三角形
+    shape: stage::Shape,
+    views: Vec<stage::View>,
+    stage_path: Option<PathBuf>,
+    editor: Option<editor::Editor>,
+    editing: bool, // 正在後台
+    quit: bool, // 已提醒過有未儲存的修改
     pose_new: bool,
     lifts_saved: Vec<f32>,
     files: Vec<PathBuf>,
@@ -112,6 +123,7 @@ struct App {
     cache: PathBuf,
     cache_size: u64,
     library: Vec<library::Entry>, // 已有順播檔的歌
+    clear_used: Vec<Option<bool>>, // 每個播放槽的 Alpha 有沒有用到
     linked: usize, // 檢查中已接上幾支順播檔
     began: std::time::Instant,
     last_shown: Option<usize>,
@@ -124,14 +136,14 @@ struct App {
     music_error: String,
 }
 
-const FRONT: Camera = Camera { yaw: 0., pitch: 14., dist: 66., at: [0., 7., -14.] };
-
 impl App {
     fn new(cc: &eframe::CreationContext, args: Vec<PathBuf>) -> App {
         fonts(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::Theme::Dark);
-        let (stage, message) = default_stage();
-        let mut a = App { stage, stage_new: true, lifts: vec![], posed: vec![], pose_new: true, lifts_saved: vec![], files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), cam: FRONT, flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, library: vec![], linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
+        let (stage, stage_path, message) = default_stage();
+        let shape = stage.shape();
+        let views = stage.views(&shape);
+        let mut a = App { stage, stage_new: true, lifts: vec![], posed: vec![], shape, stage_path, editor: None, editing: false, quit: false, cam: Camera::of(&views[0]), views, pose_new: true, lifts_saved: vec![], files: vec![], songs: vec![], song_id: String::new(), song: Song::default(), slot_of: vec![], player: None, clear: vec![], check: None, renderer: Default::default(), flat: false, labels: true, message, meter: (0., 0, 0.), load: Default::default(), cache: cache_dir(), cache_size: 0, library: vec![], clear_used: vec![], linked: 0, began: std::time::Instant::now(), last_shown: None, jumped: false, speaker: sound::Speaker::open(), volume: 0.8, listen: None, music: None, loading: None, music_error: String::new() };
         a.reset_lifts();
         a.cache_size = proxy::usage(&a.cache, false);
         a.library = library::load(&a.cache);
@@ -143,14 +155,17 @@ impl App {
 
     fn open(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
         if let Some(j) = paths.iter().find(|p| p.extension().is_some_and(|e| e == "json")) {
-            match Stage::load(j) {
-                Ok(s) => { self.stage = s; self.stage_new = true; self.reset_lifts(); self.message.clear(); self.load_song(ctx) }
-                Err(e) => self.message = e,
-            }
+            self.import_show(&j.clone(), ctx);
+            return;
+        }
+        let model = |p: &&PathBuf| p.extension().is_some_and(|e| ["fbx", "obj"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        if let Some(m) = paths.iter().find(model) {
+            self.editing = true;
+            self.editor.get_or_insert_with(|| editor::Editor::new(&self.stage)).add_model(m);
             return;
         }
         let files = movs(paths);
-        if files.is_empty() { self.message = "找不到 .mov 檔案".into(); return }
+        if files.is_empty() { self.message = "找不到 .mov 或 .mp4 檔案".into(); return }
         self.message.clear();
         self.songs = files.iter().map(|f| song_of(f)).collect();
         self.songs.sort();
@@ -206,6 +221,7 @@ impl App {
                 if p.slots[i].proxy.is_none() { let x = proxy::load(&self.cache, &p.slots[i].clip); p.set_proxy(i, x.map(Arc::new)) }
             }
         }
+        self.clear_used = self.player.iter().flat_map(|p| &p.slots).map(|s| s.proxy.as_ref().and_then(|p| check::used(&p.stats))).collect();
         if let Some(e) = self.entry() {
             if let Err(e) = library::put(&self.cache, e) { self.message = format!("無法記住這首歌：{e}") }
         }
@@ -222,17 +238,18 @@ impl App {
         let mut dirs: Vec<PathBuf> = paths.iter().filter_map(|p| Some(p.parent()?.to_path_buf())).collect();
         dirs.sort();
         dirs.dedup();
-        Some(library::Entry { id: self.song_id.clone(), title: library::title(&self.song_id, paths.first()?), dirs, total: p.slots.len(), ready: files.len(), files, size: 0 })
+        Some(library::Entry { id: self.song_id.clone(), title: library::title(&self.song_id, paths.first()?), show: self.stage.name.clone(), dirs, total: p.slots.len(), ready: files.len(), files, size: 0 })
     }
 
     fn library_ui(&mut self, ui: &mut egui::Ui) {
-        if self.library.is_empty() { return }
+        let mine: Vec<usize> = (0..self.library.len()).filter(|&i| self.library[i].show.is_empty() || self.library[i].show == self.stage.name).collect();
+        if mine.is_empty() { return }
         let busy = self.check.as_ref().is_some_and(|c| c.result.lock().unwrap().is_none());
         let now = self.entry().map(|e| (e.id, e.dirs));
         let (mut open, mut gone) = (None, None);
-        egui::CollapsingHeader::new(RichText::new(format!("有順播檔的歌　{} 首", self.library.len())).strong()).id_salt("library").default_open(true).show(ui, |ui| {
+        egui::CollapsingHeader::new(RichText::new(format!("有順播檔的歌　{} 首", mine.len())).strong()).id_salt("library").default_open(true).show(ui, |ui| {
             if busy { ui.weak("檢查中，完成或停止後才能切換"); }
-            ui.add_enabled_ui(!busy, |ui| egui::ScrollArea::vertical().id_salt("library").max_height(180.).show(ui, |ui| for (i, e) in self.library.iter().enumerate() {
+            ui.add_enabled_ui(!busy, |ui| egui::ScrollArea::vertical().id_salt("library").max_height(180.).show(ui, |ui| for (i, e) in mine.iter().map(|&i| (i, &self.library[i])) {
                 ui.horizontal(|ui| {
                     let on = now.as_ref().is_some_and(|n| n.0 == e.id && n.1 == e.dirs);
                     let part = if e.ready < e.total { format!("　{}/{} 支", e.ready, e.total) } else { String::new() };
@@ -274,8 +291,9 @@ impl App {
 
     /// 讀回上次設定的高度
     fn reset_lifts(&mut self) {
-        let old: std::collections::HashMap<String, f32> = std::fs::read_to_string(lift_note()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        self.lifts = self.stage.lifts.iter().map(|l| old.get(&l.name).copied().filter(|h| h.is_finite()).unwrap_or(0.).clamp(0., l.max)).collect();
+        let all: LiftFile = std::fs::read_to_string(lift_note()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let old = all.get(&self.stage.name);
+        self.lifts = self.stage.lifts.iter().map(|l| old.and_then(|o| o.get(&l.name)).copied().filter(|h| h.is_finite()).unwrap_or(0.).clamp(l.min, l.max)).collect();
         self.lifts_saved = self.lifts.clone();
         self.pose_new = true;
     }
@@ -283,36 +301,51 @@ impl App {
     fn lift_ui(&mut self, ui: &mut egui::Ui) {
         if self.stage.lifts.is_empty() { return }
         let old = self.lifts.clone();
-        egui::CollapsingHeader::new(RichText::new("升降台高度").strong()).default_open(true).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("全部降平").clicked() { self.lifts.fill(0.) }
-                if ui.button("露出立面").on_hover_text("中央最高、往外遞減，A／B／C 與梯立面都看得到").clicked() {
-                    for (l, h) in self.stage.lifts.iter().zip(&mut self.lifts) {
-                        *h = match l.group.as_str() { "A" => 2., "B" => 1.3, "C" => 0.8, "梯" => match l.name.trim_start_matches('梯').parse::<u8>() { Ok(n @ 1..=5) => n as f32 * 0.4, _ => 0. }, _ => 0. };
+        let mut keep = false;
+        egui::CollapsingHeader::new(RichText::new("機關位置").strong()).id_salt("lifts").default_open(true).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("全部歸零").clicked() { self.lifts.fill(0.) }
+                for p in &self.stage.presets {
+                    if ui.button(&p.name).clicked() {
+                        for (l, h) in self.stage.lifts.iter().zip(&mut self.lifts) { *h = p.values.get(&l.name).copied().unwrap_or(0.).clamp(l.min, l.max) }
                     }
                 }
-                if ui.button("全部升 2 米").clicked() { for (l, h) in self.stage.lifts.iter().zip(&mut self.lifts) { *h = l.max.min(2.) } }
+                keep = ui.button("＋ 存成陣型").on_hover_text("把現在的位置存成一個按鈕，可在後台改名或刪除").clicked();
             });
             ui.spacing_mut().slider_width = 170.;
-fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::Slider::new(h, 0.0..=max).step_by(0.05).fixed_decimals(2).suffix(" m").text(name.to_string()) }
-            let mut groups: Vec<&str> = self.stage.lifts.iter().map(|l| l.group.as_str()).collect();
-            groups.dedup();
+            fn slider<'a>(h: &'a mut f32, l: &stage::Lift, name: &str) -> egui::Slider<'a> { egui::Slider::new(h, l.min..=l.max).step_by(if l.kind == stage::Move::Spin { 1. } else { 0.05 }).max_decimals(2).suffix(l.kind.unit()).text(name.to_string()) }
+            let mut groups: Vec<&str> = vec![];
+            for l in &self.stage.lifts { if !groups.contains(&l.group.as_str()) { groups.push(&l.group) } }
             for g in groups {
                 let ids: Vec<usize> = (0..self.lifts.len()).filter(|&i| self.stage.lifts[i].group == g).collect();
-                // 整組一起調；各塊不同高時顯示最高的
-                let max = ids.iter().map(|&i| self.stage.lifts[i].max).fold(f32::MAX, f32::min);
-                let mut all = ids.iter().map(|&i| self.lifts[i]).fold(0., f32::max).min(max);
-                if ui.add(slider(&mut all, max, &format!("{g} 全部"))).changed() { for &i in &ids { self.lifts[i] = all } }
-                egui::CollapsingHeader::new(format!("{g} 單獨調整")).id_salt(("lift", g)).show(ui, |ui| {
-                    for &i in &ids { let l = &self.stage.lifts[i]; ui.add(slider(&mut self.lifts[i], l.max, &l.name)); }
-                });
+                // 動法相同的整組一起調；各塊不同時顯示最高的
+                let mut span = self.stage.lifts[ids[0]].clone();
+                let same = ids.iter().all(|&i| self.stage.lifts[i].kind == span.kind);
+                for &i in &ids { let l = &self.stage.lifts[i]; span.max = span.max.min(l.max); span.min = span.min.max(l.min) }
+                if ids.len() > 1 && same {
+                    let mut all = ids.iter().map(|&i| self.lifts[i]).fold(f32::MIN, f32::max).clamp(span.min, span.max);
+                    if ui.add(slider(&mut all, &span, &format!("{g} 全部"))).changed() { for &i in &ids { self.lifts[i] = all } }
+                    egui::CollapsingHeader::new(format!("{g} 單獨調整")).id_salt(("lift", g)).show(ui, |ui| {
+                        for &i in &ids { let l = &self.stage.lifts[i]; ui.add(slider(&mut self.lifts[i], l, &l.name)); }
+                    });
+                } else {
+                    for &i in &ids { let l = &self.stage.lifts[i]; ui.add(slider(&mut self.lifts[i], l, &l.name)); }
+                }
             }
         });
+        if keep {
+            if self.editor.as_ref().is_some_and(|e| e.dirty) { self.message = "後台有未儲存的修改，請先儲存或放棄".into() } else {
+                let mut s = self.stage.clone();
+                s.presets.push(editor::preset(&s, &self.lifts));
+                if self.save_show(&s) { self.stage = s; self.editor = None }
+            }
+        }
         if self.lifts != old { self.pose_new = true }
         // 放開滑鼠後才存檔
         if self.lifts_saved != self.lifts && !ui.input(|i| i.pointer.any_down()) {
             self.lifts_saved = self.lifts.clone();
-            let m: std::collections::BTreeMap<&str, f32> = self.stage.lifts.iter().map(|l| l.name.as_str()).zip(self.lifts.iter().copied()).collect();
+            let mut m: LiftFile = std::fs::read_to_string(lift_note()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            m.insert(self.stage.name.clone(), self.stage.lifts.iter().map(|l| l.name.clone()).zip(self.lifts.iter().copied()).collect());
             let _ = std::fs::create_dir_all(proxy::default_dir());
             let _ = std::fs::write(lift_note(), serde_json::to_string(&m).unwrap_or_default());
         }
@@ -348,8 +381,8 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
             if ui.button(RichText::new("開啟影片資料夾").strong()).clicked() {
                 if let Some(d) = rfd::FileDialog::new().pick_folder() { self.open(&[d], &ctx) }
             }
-            if ui.button("載入舞台檔").clicked() {
-                if let Some(f) = rfd::FileDialog::new().add_filter("舞台檔", &["json"]).pick_file() { self.open(&[f], &ctx) }
+            if let Some(p) = editor::show_box(ui, &self.stage.name, self.stage_path.as_deref()) {
+                if self.editor.as_ref().is_some_and(|e| e.dirty) { self.message = "後台有未儲存的修改，請先儲存或放棄".into() } else { self.open_show(&p, &ctx) }
             }
         });
         if !self.message.is_empty() { ui.colored_label(RED, &self.message); }
@@ -402,10 +435,19 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
             });
             if let Some(i) = self.song.assign[k] {
                 let c = &self.song.clips[i];
-                ui.weak(format!("      {} 格　{}×{}　{}", c.total(), c.width, c.height, match c.codec.as_str() { "Hap1" => "HAP", "Hap5" => "HAP Alpha", "HapY" => "HAP Q", "HapM" => "HAP Q Alpha", "Hap7" => "HAP R", x => x }));
+                ui.horizontal(|ui| {
+                    ui.weak(format!("      {} 格　{}×{}　{}", c.total(), c.width, c.height, c.format()));
+                    let used = slot.and_then(|i| self.clear_used.get(i).copied().flatten());
+                    match (c.alpha, used) {
+                        (false, _) => ui.weak("無 Alpha"),
+                        (true, Some(false)) => ui.colored_label(AMBER, "有 Alpha（全不透明）").on_hover_text("格式帶 Alpha 通道，但整支沒有任何透明的地方"),
+                        (true, Some(true)) => ui.colored_label(BLUE, "有 Alpha（有透明）"),
+                        (true, None) => ui.colored_label(BLUE, "有 Alpha").on_hover_text("檢查整首後會知道實際有沒有透明的地方"),
+                    };
+                });
             }
             for w in self.song.warnings(&self.stage, k) { ui.colored_label(AMBER, format!("      {w}")); }
-            if s.vertices.is_empty() && slot.is_some() { ui.weak("      模型沒有這面，請切到「平面」檢視"); }
+            if slot.is_some() && !self.stage.pieces.iter().any(|p| p.screen == k as i32) { ui.weak("      模型沒有這面，請切到「平面」檢視"); }
         }
         if changed { self.rebuild(&ctx) }
     }
@@ -425,7 +467,7 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
     }
 
     fn check_ui(&mut self, ui: &mut egui::Ui) {
-        let Some(p) = self.player.as_mut() else { ui.weak("把 HAP 影片資料夾拖進視窗即可開始"); return };
+        let Some(p) = self.player.as_mut() else { ui.weak("把影片資料夾拖進視窗即可開始"); return };
         let mut jump = None;
         match &self.check {
             None => {
@@ -526,6 +568,7 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
+        if self.editing { return }
         if ctx.memory(|m| m.focused().is_some()) { ctx.memory_mut(|m| if let Some(f) = m.focused() { m.surrender_focus(f) }) }
         let Some(p) = self.player.as_mut() else { return };
         ctx.input(|i| {
@@ -540,6 +583,7 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
 
     fn canvas(&mut self, ui: &mut egui::Ui, uploads: Vec<(usize, Arc<player::Picture>)>) {
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        self.edit_click(&r, rect);
         let d = r.drag_delta();
         if r.dragged_by(egui::PointerButton::Primary) {
             self.cam.yaw -= d.x * 0.3;
@@ -550,21 +594,39 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
         }
         if r.hovered() {
             let z = ui.input(|i| i.smooth_scroll_delta.y);
-            self.cam.dist = (self.cam.dist * (-z * 0.002).exp()).clamp(3., 250.);
+            self.cam.dist = (self.cam.dist * (-z * 0.002).exp()).clamp(0.5, 3000.);
         }
         let aspect = rect.width() / rect.height().max(1.);
         let (tiles, size) = view::flat_layout(&self.stage.screens);
-        let vp = if self.flat { view::flat_matrix(size, aspect) } else { self.cam.matrix(aspect) };
+        let flat = self.flat && !self.editing;
+        let vp = if flat { view::flat_matrix(size, aspect) } else { self.cam.matrix(aspect) };
         let state = |k: usize| self.slot_of[k].and_then(|i| self.player.as_ref().map(|p| (&p.slots[i], p.slots[i].state)));
         let items = (0..self.stage.screens.len()).map(|k| match state(k) {
             Some((s, st)) => Item { on: s.visible && st != "已結束", alert: s.visible && !st.is_empty() },
             None => Item { on: false, alert: false },
         }).collect();
         let screen_of = |slot: usize| self.slot_of.iter().position(|s| *s == Some(slot));
-        let scene = Mutex::new(Scene { vp, flat: self.flat, items, uploads: uploads.into_iter().filter_map(|(i, p)| Some((screen_of(i)?, p))).collect(), clear: std::mem::take(&mut self.clear) });
+        let scene = Mutex::new(Scene { vp, flat, edit: self.editor.as_ref().filter(|_| self.editing).map(|e| e.items()), items, uploads: uploads.into_iter().filter_map(|(i, p)| Some((screen_of(i)?, p))).collect(), clear: std::mem::take(&mut self.clear) });
         let rend = self.renderer.clone();
         let stage = std::mem::take(&mut self.stage_new).then(|| self.stage.screens.clone());
-        let pose = (std::mem::take(&mut self.pose_new) || stage.is_some()).then(|| { let p = self.stage.pose(&self.lifts); self.posed = p.0.clone(); p });
+        let pose = (std::mem::take(&mut self.pose_new) || stage.is_some()).then(|| {
+            let (v, body) = self.stage.pose(&self.shape, &self.lifts);
+            let p = self.stage.merge(&v, body);
+            self.posed = p.0.clone();
+            p
+        });
+        let edit = self.editor.as_mut().filter(|e| self.editing && e.touch).map(|e| {
+            e.touch = false;
+            e.shape = e.draft.shape();
+            e.views = e.draft.views(&e.shape);
+            e.posed = e.draft.pose(&e.shape, &e.test).0;
+            e.posed.clone()
+        });
+        if let Some(e) = self.editor.as_mut().filter(|e| self.editing && e.aim.is_some()) {
+            let sel = e.aim.take() == Some(true);
+            (self.cam.at, self.cam.dist) = e.target(sel);
+            ui.ctx().request_repaint();
+        }
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
             let gl = painter.gl();
             let mut g = rend.lock().unwrap();
@@ -572,6 +634,7 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
             if let Ok(r) = slot {
                 if let Some(s) = &stage { r.set_stage(gl, s) }
                 if let Some(p) = &pose { r.set_pose(gl, &p.0, &p.1) }
+                if let Some(p) = &edit { r.set_edit(gl, p) }
                 let mut s = scene.lock().unwrap();
                 r.paint(gl, &s);
                 s.uploads.clear();
@@ -581,19 +644,20 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
             Some(Err(e)) | Some(Ok(Renderer { error: Some(e), .. })) => { ui.painter().text(rect.center(), Align2::CENTER_CENTER, e, FontId::proportional(18.), RED); }
             _ => {}
         }
+        if self.editing { return }
         if self.player.is_none() {
-            ui.painter().text(rect.center_top() + egui::vec2(0., 40.), Align2::CENTER_TOP, "把這首歌的 HAP 影片資料夾拖到這裡", FontId::proportional(24.), Color32::WHITE);
+            ui.painter().text(rect.center_top() + egui::vec2(0., 40.), Align2::CENTER_TOP, "把這首歌的影片資料夾拖到這裡", FontId::proportional(24.), Color32::WHITE);
         }
         for (k, s) in self.stage.screens.iter().enumerate() {
             let st = state(k).map_or("", |s| if s.0.visible { s.1 } else { "" });
             if !self.labels && st.is_empty() { continue }
-            let p = if self.flat { let t = tiles[k]; Some([t[0], t[1], 0.]) } else { anchor(&self.posed[k]) };
+            let p = if flat { let t = tiles[k]; Some([t[0], t[1], 0.]) } else { self.posed.get(k).and_then(|v| anchor(v)) };
             let Some((x, y)) = p.and_then(|p| view::project(&vp, p)) else { continue };
             let pos = rect.min + egui::vec2(x * rect.width(), y * rect.height());
             if !rect.contains(pos) { continue }
             let text = if st.is_empty() { s.name.clone() } else { format!("{}　{st}", s.name) };
             let g = ui.painter().layout_no_wrap(text, FontId::proportional(13.), Color32::WHITE);
-            let at = if self.flat { pos + egui::vec2(4., 4.) } else { pos - g.size() / 2. };
+            let at = if flat { pos + egui::vec2(4., 4.) } else { pos - g.size() / 2. };
             let bg = if st.is_empty() { Color32::from_black_alpha(170) } else { Color32::from_rgb(196, 0, 24) };
             ui.painter().rect_filled(egui::Rect::from_min_size(at, g.size()).expand2(egui::vec2(5., 2.)), 3., bg);
             ui.painter().galley(at, g, Color32::WHITE);
@@ -602,14 +666,28 @@ fn slider<'a>(h: &'a mut f32, max: f32, name: &str) -> egui::Slider<'a> { egui::
 }
 
 /// 標籤位置：第一塊三角形中心附近，環狀分布的立屏才不會全部疊在正中央
-fn anchor(s: &stage::Screen) -> Option<[f32; 3]> {
-    let v = &s.vertices;
+fn anchor(v: &[f32]) -> Option<[f32; 3]> {
     if v.is_empty() { return None }
     let n = (v.len() / 5) as f32;
     let c = [0, 1, 2].map(|k| v.iter().skip(k).step_by(5).sum::<f32>() / n);
-    if !s.id.ends_with("_E") { return Some(c) }
-    // 立屏：取最靠近觀眾（z 最大）的頂點
-    v.chunks(5).max_by(|a, b| a[2].total_cmp(&b[2])).map(|p| [p[0], p[1], p[2]])
+    let near = v.chunks(5).map(|q| { let d = view::sub([q[0], q[1], q[2]], c); view::dot(d, d) }).fold(f32::MAX, f32::min).sqrt();
+    let at = |q: &[f32]| [q[0], q[1], q[2]];
+    let up = v.chunks_exact(15).map(|t| view::norm(view::cross(view::sub(at(&t[5..]), at(t)), view::sub(at(&t[10..]), at(t))))[1].abs()).sum::<f32>() / n * 3.;
+    // 環狀分布的立屏中心是空的，改取最靠近觀眾（z 最大）的頂點
+    if up > 0.3 || near < 1. || v.len() <= 60 { return Some(c) }
+    v.chunks(5).max_by(|a, b| a[2].total_cmp(&b[2])).map(at)
+}
+
+impl App {
+    /// 後台：點 3D 畫面選零件
+    fn edit_click(&mut self, r: &egui::Response, rect: egui::Rect) {
+        let Some(e) = self.editor.as_mut().filter(|_| self.editing && r.clicked()) else { return };
+        let Some(p) = r.interact_pointer_pos() else { return };
+        let (x, y) = ((p.x - rect.min.x) / rect.width(), (p.y - rect.min.y) / rect.height().max(1.));
+        let (eye, dir) = self.cam.ray(x, y, rect.width() / rect.height().max(1.));
+        e.click(eye, dir, r.ctx.input(|i| i.modifiers.shift || i.modifiers.command));
+        r.ctx.request_repaint();
+    }
 }
 
 impl eframe::App for App {
@@ -617,19 +695,33 @@ impl eframe::App for App {
         let drop: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !drop.is_empty() { self.open(&drop, ctx) }
         self.keys(ctx);
-        egui::SidePanel::right("side").default_width(360.).show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.side(ui)));
+        egui::SidePanel::right("side").default_width(360.).show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| if self.editing { self.editor_ui(ui) } else { self.side(ui) }));
         egui::TopBottomPanel::bottom("bar").show(ctx, |ui| { ui.add_space(6.); self.transport(ui); ui.add_space(4.) });
         egui::TopBottomPanel::top("top").show(ctx, |ui| ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.flat, false, "舞台");
-            ui.selectable_value(&mut self.flat, true, "平面");
-            ui.separator();
-            for (t, c) in [("正面", FRONT), ("斜側", Camera { yaw: 38., pitch: 24., dist: 78., ..FRONT }), ("側面", Camera { yaw: 85., pitch: 8., dist: 90., ..FRONT }), ("俯視", Camera { yaw: 0., pitch: 89., dist: 100., ..FRONT }), ("中央舞台", Camera { yaw: 25., pitch: 30., dist: 45., at: [0., 2., 0.] }), ("階梯", Camera { yaw: 40., pitch: 22., dist: 32., at: [0., 3.5, -13.] })] {
-                if ui.button(t).clicked() { self.cam = c; self.flat = false }
+            for (t, f, e) in [("舞台", false, false), ("平面", true, false), ("後台", false, true)] {
+                let on = self.editing == e && (e || self.flat == f);
+                let dirty = e && self.editor.as_ref().is_some_and(|e| e.dirty);
+                if ui.selectable_label(on, if dirty { "後台（未儲存）" } else { t }).clicked() {
+                    self.editing = e;
+                    if !e { self.flat = f }
+                    if e { if let Some(p) = self.player.as_mut() { p.play(false) } }
+                    if let Some(e) = &mut self.editor { e.touch = true }
+                }
             }
+            ui.separator();
+            // 後台顯示修改中的視角
+            let draft = self.editor.as_ref().filter(|e| self.editing && !e.views.is_empty()).map(|e| if e.draft.views.is_empty() { &e.views } else { &e.draft.views });
+            for v in draft.unwrap_or(&self.views) { if ui.button(&v.name).clicked() { self.cam = Camera::of(v); self.flat = false } }
             ui.separator();
             ui.checkbox(&mut self.labels, "名稱");
             ui.weak("左鍵拖：旋轉　右鍵拖：平移　滾輪：縮放　空白鍵：播放　←→：逐格");
         }));
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit && self.editor.as_ref().is_some_and(|e| e.dirty) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit = true;
+            self.editing = true;
+            self.message = "後台有未儲存的修改。要放棄的話，再關閉一次即可".into();
+        }
         let dt = ctx.input(|i| i.unstable_dt).min(0.25) as f64;
         let now = ctx.input(|i| i.time);
         let mut up = vec![];
@@ -679,6 +771,8 @@ fn fonts(ctx: &egui::Context) {
     }
 }
 
+/// 場次 -> 機關 -> 位置
+type LiftFile = std::collections::BTreeMap<String, std::collections::BTreeMap<String, f32>>;
 fn lift_note() -> PathBuf { proxy::default_dir().join("lifts.json") }
 
 fn cache_note() -> PathBuf { proxy::default_dir().join("location.txt") }
@@ -688,17 +782,15 @@ fn cache_dir() -> PathBuf {
     std::env::var_os("HAP_STAGE_CACHE").map(PathBuf::from).or_else(|| std::fs::read_to_string(cache_note()).ok().map(PathBuf::from)).unwrap_or_else(proxy::default_dir)
 }
 
-fn default_stage() -> (Stage, String) {
-    let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("stage.json"))).filter(|p| p.exists());
-    match Stage::load(&near.unwrap_or_else(|| "stage.json".into())) {
-        Ok(s) => (s, String::new()),
-        Err(e) => (Stage { fps: 30., screens: vec![], lifts: vec![] }, format!("{e}\n請把 stage.json 放在程式旁邊，或按「載入舞台檔」")),
-    }
+fn default_stage() -> (Stage, Option<PathBuf>, String) {
+    let empty = Stage { name: "新場次".into(), fps: 30., ..Default::default() };
+    let Some(p) = editor::last_show() else { return (empty, None, "還沒有舞台。按上方「後台」建立場次，或把 stage.json 放在程式旁邊".into()) };
+    match Stage::load(&p) { Ok(s) => (s, Some(p), String::new()), Err(e) => (empty, None, e) }
 }
 
 /// 命令列模式：--check 列出問題；--bench 測讀取與解壓速度（不開視窗）
 fn headless(mode: &str, paths: &[PathBuf]) -> i32 {
-    let (stage, e) = default_stage();
+    let (stage, _, e) = default_stage();
     if !e.is_empty() { eprintln!("{e}") }
     let song = Song::open(&stage, &movs(paths));
     for e in &song.errors { println!("! {e}") }

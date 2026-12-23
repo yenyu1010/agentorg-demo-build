@@ -1,5 +1,5 @@
 //! 多支同步播放：所有螢幕都備妥同一格才一起換畫面。播放時優先用順播檔，停下來換回原始畫質。
-use crate::hap::{decode, read_at, Clip, Tex, MISSING};
+use crate::hap::{read_at, Clip, Kind, Tex, MISSING};
 use crate::proxy::{self, Proxy};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -98,6 +98,13 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, pool: Pool, load: Arc<Load>, wake: Ar
         let (path, (off, n)) = match &job.proxy { Some(p) => (&p.path, p.index[i]), None => (&c.path, c.samples[i]) };
         let r = (|| {
             if n == 0 { return Err("影格損壞".to_string()) }
+            if job.proxy.is_none() && c.external() {
+                let (t, mut px) = (Instant::now(), vec![]);
+                crate::ffmpeg::Reader::new(c, Some(i), c.width, c.height)?.next(&mut px).ok_or("影格損壞")?;
+                if c.kind == Kind::DxvHq { px.chunks_exact_mut(4).for_each(|p| p[3] = 255) }
+                load.decode_us.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                return Ok(Arc::new(Picture { planes: vec![(Tex::Rgba, px)], size: (c.width, c.height), crop: (1., 1.), pool: pool.clone() }));
+            }
             let id = (job.slot, job.key.1);
             if !files.contains_key(&id) { files.insert(id, File::open(path).map_err(|e| e.to_string())?); }
             buf.resize(n as usize, 0);
@@ -108,7 +115,7 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, pool: Pool, load: Arc<Load>, wake: Ar
                 Some(p) => (vec![(Tex::Dxt1, proxy::unpack(&buf, p.size, take)?)], p.size, p.crop),
                 None => {
                     let size = (c.width.next_multiple_of(4), c.height.next_multiple_of(4));
-                    (decode(&buf, c.width, c.height, take)?, size, (c.width as f32 / size.0 as f32, c.height as f32 / size.1 as f32))
+                    (c.decode(&buf, take)?, size, (c.width as f32 / size.0 as f32, c.height as f32 / size.1 as f32))
                 }
             };
             load.jobs.fetch_add(1, Relaxed);
@@ -146,6 +153,7 @@ impl Player {
 
     fn key(&self, s: &Slot, n: usize) -> (usize, Option<Key>) {
         let f = (n as f64 / self.fps * s.clip.fps + 1e-4) as usize;
+        if s.clip.external() && s.proxy.is_none() && !self.sharp && f < s.clip.total() { return (f, None) } // 播放中解不出來，維持原畫面
         (f, s.clip.hold.get(f).map(|&k| (k, s.proxy.is_some() && !self.sharp)))
     }
 
@@ -223,7 +231,12 @@ impl Player {
             for i in 0..self.slots.len() {
                 let (f, k) = self.key(&self.slots[i], self.target);
                 let s = &mut self.slots[i];
-                let Some(k) = k else { s.state = "已結束"; s.current = None; continue };
+                let Some(k) = k else {
+                    if f < s.clip.total() { s.state = "要先產生順播檔"; continue }
+                    s.state = "已結束";
+                    s.current = None;
+                    continue
+                };
                 s.state = if s.clip.frames[f] == MISSING { "缺格" } else { "" };
                 if s.visible {
                     match s.ready.get(&k) {

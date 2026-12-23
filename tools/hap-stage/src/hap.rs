@@ -1,4 +1,4 @@
-//! MOV 容器與 HAP 影格解析。只讀索引，影像資料由播放時按格讀取。
+//! MOV／MP4 容器與 HAP 影格解析。只讀索引，影像資料由播放時按格讀取。
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -182,7 +182,13 @@ fn asc(b: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// 解碼方式。Hap、Dxv 直接交給顯示卡；其餘由 ffmpeg 解成像素
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind { Hap, Dxv, DxvHq, Mp4 }
+
 pub struct Clip {
+    pub kind: Kind,
+    pub alpha: bool, // 格式本身帶不帶 Alpha 通道
     pub path: PathBuf,
     pub file: File,
     pub codec: String,
@@ -196,6 +202,29 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// 給人看的格式名稱
+    pub fn format(&self) -> &str {
+        match (self.codec.as_str(), self.kind, self.alpha) {
+            ("Hap1", ..) => "HAP",
+            ("Hap5", ..) => "HAP Alpha",
+            ("HapY", ..) => "HAP Q",
+            ("HapM", ..) => "HAP Q Alpha",
+            ("Hap7", ..) => "HAP R",
+            (_, Kind::DxvHq, _) => "DXV3 高畫質",
+            (_, Kind::Dxv, _) => "DXV3 一般畫質",
+            ("avc1" | "avc3", ..) => "H.264",
+            ("hvc1" | "hev1", ..) => "H.265",
+            (x, ..) => x,
+        }
+    }
+
+    /// 需要 ffmpeg 才能解碼，沒有順播檔時無法即時播放
+    pub fn external(&self) -> bool { matches!(self.kind, Kind::DxvHq | Kind::Mp4) }
+
+    pub fn decode(&self, packet: &[u8], take: impl FnMut(usize) -> Vec<u8>) -> Res<Vec<(Tex, Vec<u8>)>> {
+        if self.kind == Kind::Dxv { crate::dxv::decode(packet, self.width, self.height, take) } else { decode(packet, self.width, self.height, take) }
+    }
+
     pub fn total(&self) -> usize {
         self.frames.len()
     }
@@ -239,7 +268,7 @@ impl Clip {
             }
             p += n;
         }
-        let moov = moov.ok_or("檔案不完整（輸出未完成？）或不是 MOV")?;
+        let moov = moov.ok_or("檔案不完整（輸出未完成？）或不是 MOV／MP4")?;
         let kind = |t: &[u8]| find(t, &[b"mdia", b"hdlr"]).ok().and_then(|h| h.get(8..12).map(|x| x.to_vec()));
         let traks: Vec<_> = boxes(&moov).into_iter().filter(|b| &b.0 == b"trak").map(|b| b.1).collect();
         let audio = traks.iter().find(|t| kind(t).as_deref() == Some(b"soun")).and_then(|t| open_audio(t).ok());
@@ -249,15 +278,27 @@ impl Clip {
         let stbl = find(trak, &[b"mdia", b"minf", b"stbl"])?;
         let stsd = find(stbl, &[b"stsd"])?;
         let codec = String::from_utf8_lossy(stsd.get(12..16).ok_or("檔案結構損壞")?).into_owned();
-        if !codec.starts_with("Hap") {
-            return Err(format!("編碼是 {codec}，不是 HAP"));
-        }
         let (width, height) = (be(stsd, 40, 2)? as u32, be(stsd, 42, 2)? as u32);
         if width == 0 || height == 0 {
             return Err("檔案結構損壞".into());
         }
 
         let samples = samples(stbl)?;
+        let (kind, alpha) = match codec.as_str() {
+            "avc1" | "avc3" | "hvc1" | "hev1" => (Kind::Mp4, false),
+            "DXD3" | "DXDI" => {
+                let mut h = [0u8; 4];
+                let first = samples.iter().find(|s| s.1 >= 12).ok_or("沒有任何影格")?;
+                read_at(&file, &mut h, first.0).map_err(|e| format!("讀取失敗：{e}"))?;
+                match crate::dxv::kind(&h) {
+                    Some((Some(_), a)) => (Kind::Dxv, a),
+                    Some((None, a)) => (Kind::DxvHq, a),
+                    None => return Err("舊版 DXV，請改用 DXV3 輸出".into()),
+                }
+            }
+            x if x.starts_with("Hap") => (Kind::Hap, matches!(x, "Hap5" | "HapM" | "Hap7")),
+            x => return Err(format!("編碼是 {x}，只支援 HAP、DXV3、H.264、H.265")),
+        };
         let stts = find(stbl, &[b"stts"])?;
         let mut entries = vec![];
         for i in 0..be(stts, 4, 4)? as usize {
@@ -271,38 +312,54 @@ impl Clip {
         let mode = hist.iter().filter(|x| *x.0 > 0).max_by_key(|x| *x.1).map(|x| *x.0).ok_or("沒有任何影格")?;
         let (sn, st) = entries.iter().filter(|e| e.1.abs_diff(mode) <= 1).fold((0, 0), |a, e| (a.0 + e.0, a.1 + e.0 * e.1));
         let fps = scale * sn as f64 / st as f64;
-        let (mut frames, mut t, mut i) = (vec![], 0u64, 0u32);
+        let mut times: Vec<i64> = vec![];
+        let mut t = 0i64;
         for (n, d) in entries {
             for _ in 0..n {
-                if i as usize >= samples.len() {
-                    break;
-                }
-                let f = (t as f64 / scale * fps).round() as usize;
-                if f > 10_000_000 {
-                    return Err("時間碼損壞".into());
-                }
-                if frames.len() <= f {
-                    frames.resize(f + 1, MISSING);
-                }
-                frames[f] = i;
-                i += 1;
-                t += d;
+                if times.len() >= samples.len() { break }
+                times.push(t);
+                t += d as i64;
             }
+        }
+        // MP4 的 B 影格解碼順序和顯示順序不同，要換算成顯示時間再排序；編號就是 ffmpeg 輸出的順序
+        if let Ok(c) = find(stbl, &[b"ctts"]) {
+            let mut k = 0;
+            for i in 0..be(c, 4, 4)? as usize {
+                let (n, d) = (be(c, 8 + i * 8, 4)? as usize, be(c, 12 + i * 8, 4)? as u32 as i32 as i64);
+                for x in times.iter_mut().skip(k).take(n) { *x += d }
+                k += n;
+            }
+            times.sort();
+            let first = times.first().copied().unwrap_or(0);
+            for x in &mut times { *x -= first }
+        }
+        let mut frames = vec![];
+        for (i, t) in times.into_iter().enumerate() {
+            let f = (t as f64 / scale * fps).round() as usize;
+            if f > 10_000_000 {
+                return Err("時間碼損壞".into());
+            }
+            if frames.len() <= f {
+                frames.resize(f + 1, MISSING);
+            }
+            frames[f] = i as u32;
         }
         if frames.is_empty() {
             return Err("沒有任何影格".into());
         }
         let mut last = 0;
         let hold = frames.iter().map(|&s| { if s != MISSING { last = s } last }).collect();
-        Ok(Clip { path: path.into(), file, codec, width, height, fps, audio, samples, frames, hold })
+        Ok(Clip { kind, alpha, path: path.into(), file, codec, width, height, fps, audio, samples, frames, hold })
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Tex { Dxt1, Dxt5, YCoCg, Alpha, Bc7 }
+/// Dxt4：與 Dxt5 相同，但顏色已乘過 Alpha（DXV）。Rgba：ffmpeg 解出的像素
+pub enum Tex { Dxt1, Dxt5, Dxt4, YCoCg, Alpha, Bc7, Rgba }
 
 impl Tex {
     pub fn size(self, w: u32, h: u32) -> usize {
+        if self == Tex::Rgba { return (w * h * 4) as usize }
         let n = (w.div_ceil(4) * h.div_ceil(4)) as usize;
         n * if matches!(self, Tex::Dxt1 | Tex::Alpha) { 8 } else { 16 }
     }
@@ -320,6 +377,20 @@ fn section(b: &[u8]) -> Res<(u8, &[u8], &[u8])> {
         return Err(bad.into());
     }
     Ok((h[3], &b[at..at + n], &b[at + n..]))
+}
+
+/// Alpha 通道裡有沒有任何不是全不透明的地方
+pub fn translucent(planes: &[(Tex, Vec<u8>)]) -> bool {
+    let solid = |b: &[u8]| {
+        let x = u64::from_le_bytes(b[..8].try_into().unwrap()) >> 16;
+        b[0] == 255 && (x == 0 || b[1] == 255 && x >> 1 & x >> 2 & !x & 0x2492_4924_9249 == 0)
+    };
+    match planes {
+        [(Tex::Dxt5 | Tex::Dxt4, d)] => d.chunks_exact(16).any(|b| !solid(b)),
+        [_, (Tex::Alpha, d)] => d.chunks_exact(8).any(|b| !solid(b)),
+        [(Tex::Rgba, d)] => d.chunks_exact(4).any(|p| p[3] != 255),
+        _ => false,
+    }
 }
 
 /// 解壓一格。`take` 提供可重複使用的緩衝區。
@@ -404,8 +475,9 @@ pub fn darkness(planes: &[(Tex, Vec<u8>)], level: u8) -> Option<(f32, f32)> {
         let mut v = match tex {
             Tex::Dxt1 => peak565(b),
             Tex::Dxt5 => peak565(&b[8..]) * peak_bc4(b) / 255,
+            Tex::Dxt4 => peak565(&b[8..]),
             Tex::YCoCg | Tex::Alpha => peak_bc4(b),
-            Tex::Bc7 => return None,
+            Tex::Bc7 | Tex::Rgba => return None,
         };
         if let Some(a) = alpha {
             v = v * peak_bc4(a.get(i * 8..i * 8 + 8)?) / 255;

@@ -10,7 +10,7 @@ const ROW: usize = 26;
 const FOOT: usize = 28;
 
 #[derive(Clone, Copy, Default)]
-pub struct Stat { pub hash: u64, pub black: bool, pub luma: f32, pub broken: bool }
+pub struct Stat { pub hash: u64, pub black: bool, pub luma: f32, pub broken: bool, pub clear: Option<bool> } // clear：Alpha 有沒有用到；舊檔不知道
 
 pub struct Proxy {
     pub path: PathBuf,
@@ -56,7 +56,7 @@ pub fn load(dir: &Path, c: &Clip) -> Option<Proxy> {
     let (mut index, mut stats) = (vec![], vec![]);
     for r in t.chunks_exact(ROW) {
         index.push((u64::from_le_bytes(r[..8].try_into().unwrap()), u32::from_le_bytes(r[8..12].try_into().unwrap())));
-        stats.push(Stat { hash: u64::from_le_bytes(r[12..20].try_into().unwrap()), luma: f32::from_le_bytes(r[20..24].try_into().unwrap()), black: r[24] == 1, broken: r[25] == 1 });
+        stats.push(Stat { hash: u64::from_le_bytes(r[12..20].try_into().unwrap()), luma: f32::from_le_bytes(r[20..24].try_into().unwrap()), black: r[24] == 1, broken: r[25] & 1 == 1, clear: (r[25] & 4 != 0).then_some(r[25] & 2 != 0) });
     }
     let f32_ = |p| f32::from_bits(u(p));
     Some(Proxy { path, size: (u(12), u(16)), crop: (f32_(20), f32_(24)), index, stats })
@@ -86,7 +86,7 @@ impl Writer {
             r[12..20].copy_from_slice(&s.hash.to_le_bytes());
             r[20..24].copy_from_slice(&s.luma.to_le_bytes());
             r[24] = s.black as u8;
-            r[25] = s.broken as u8;
+            r[25] = s.broken as u8 | s.clear.map_or(0, |c| 4 | (c as u8) << 1);
             self.out.write_all(&r)?;
         }
         let (w, h, k) = shape(c.width, c.height);
@@ -137,9 +137,9 @@ fn shrink(planes: &[(Tex, Vec<u8>)], bw: usize, bh: usize, n: usize) -> Option<V
     for i in 0..bw * bh {
         let (color, alpha) = match tex {
             Tex::Dxt1 => (Some(&d[i * 8..i * 8 + 8]), None),
-            Tex::Dxt5 | Tex::YCoCg => (Some(&d[i * 16 + 8..i * 16 + 16]), Some(&d[i * 16..i * 16 + 8])),
+            Tex::Dxt5 | Tex::Dxt4 | Tex::YCoCg => (Some(&d[i * 16 + 8..i * 16 + 16]), Some(&d[i * 16..i * 16 + 8])),
             Tex::Alpha => (None, Some(&d[i * 8..i * 8 + 8])),
-            Tex::Bc7 => return None,
+            Tex::Bc7 | Tex::Rgba => return None,
         };
         let mask = extra.map(|e| &e[i * 8..i * 8 + 8]);
         let (mut pal, mut bits) = ([[255i32; 3]; 4], 0u32);
@@ -172,7 +172,7 @@ fn shrink(planes: &[(Tex, Vec<u8>)], bw: usize, bh: usize, n: usize) -> Option<V
                 let s = v[2] as f32 / 8. + 1.;
                 let (co, cg, y) = ((v[0] as f32 - 128.) / s, (v[1] as f32 - 128.) / s, a as f32);
                 v = [y + co - cg, y + cg, y - co - cg].map(|x| x.clamp(0., 255.) as i32);
-            } else if a < 255 {
+            } else if a < 255 && *tex != Tex::Dxt4 {
                 for x in &mut v { *x = *x * a / 255 }
             }
             if let Some(m) = mask { let m = mean(m, cell); for x in &mut v { *x = *x * m / 255 } }
@@ -226,6 +226,12 @@ pub fn make(planes: &[(Tex, Vec<u8>)], w: u32, h: u32) -> Option<Vec<u8>> {
     let (tw, th, _) = shape(w, h);
     let px = shrink(planes, bw, bh, n)?;
     snap::raw::Encoder::new().compress_vec(&encode(&px, bw * n, bh * n, tw as usize, th as usize)).ok()
+}
+
+/// ffmpeg 解出、已縮小的 RGB -> 順播資料
+pub fn make_rgb(px: &[[u8; 3]], w: usize, h: usize, c: &Clip) -> Option<Vec<u8>> {
+    let (tw, th, _) = shape(c.width, c.height);
+    snap::raw::Encoder::new().compress_vec(&encode(px, w, h, tw as usize, th as usize)).ok()
 }
 
 pub fn unpack(data: &[u8], size: (u32, u32), take: impl FnOnce(usize) -> Vec<u8>) -> Res<Vec<u8>> {

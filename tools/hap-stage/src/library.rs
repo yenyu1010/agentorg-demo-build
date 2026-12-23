@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub struct Entry {
     pub id: String,         // 曲目編號，可能是空的
     pub title: String,
+    #[serde(default)]
+    pub show: String,       // 哪個場次；空的是舊紀錄
     pub dirs: Vec<PathBuf>, // 原始檔所在資料夾
     pub total: usize,       // 這首歌的影片數
     pub ready: usize,       // 其中有順播檔的
@@ -54,6 +56,13 @@ pub fn put(dir: &Path, mut new: Entry) -> std::io::Result<()> {
     save(dir, &v)
 }
 
+/// 場次改名時，歌單跟著改
+pub fn rename(dir: &Path, old: &str, new: &str) -> std::io::Result<()> {
+    let mut v = load(dir);
+    for e in v.iter_mut().filter(|e| e.show == old) { e.show = new.into() }
+    if v.is_empty() { Ok(()) } else { save(dir, &v) }
+}
+
 /// 刪除一首歌的順播檔；其他歌也在用的保留
 pub fn remove(dir: &Path, gone: &Entry) -> std::io::Result<()> {
     let mut v = load(dir);
@@ -72,7 +81,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("hap-stage-lib-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         for f in ["a.hsp", "b.hsp", "c.hsp", "keep.txt"] { std::fs::write(d.join(f), "1234").unwrap() }
-        let e = |id: &str, files: &[&str]| Entry { id: id.into(), title: id.into(), dirs: vec!["x".into()], total: 2, ready: files.len(), files: files.iter().map(|s| s.to_string()).collect(), size: 0 };
+        let e = |id: &str, files: &[&str]| Entry { id: id.into(), title: id.into(), show: String::new(), dirs: vec!["x".into()], total: 2, ready: files.len(), files: files.iter().map(|s| s.to_string()).collect(), size: 0 };
         put(&d, e("S02", &["c.hsp", "a.hsp"])).unwrap();
         put(&d, e("S01", &["a.hsp"])).unwrap();
         put(&d, e("S01", &["b.hsp", "../keep.txt", "keep.txt"])).unwrap(); // 重新輸出

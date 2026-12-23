@@ -1,8 +1,20 @@
 # HAP 舞台預覽
 
-把一首歌的全部 HAP `.mov` 同步播放在 3D 舞台上，並逐格檢查。原生桌面程式，不需要 ffmpeg、Python 或瀏覽器。
+把一首歌的全部影片同步播放在 3D 舞台上，並逐格檢查。原生桌面程式，不需要 Python 或瀏覽器。舞台與機關可在程式內的「後台」設定，不限哪一場演出。
 
-HAP 只由 CPU 解壓，材質直接交給顯示卡。檔案只讀當下需要的影格，不會整支載入，適合數十 GB 的檔案。
+## 支援格式
+| 格式 | 怎麼播 | Alpha |
+|---|---|---|
+| HAP、HAP Q | 直接交給顯示卡 | 無 |
+| HAP Alpha、HAP Q Alpha | 直接交給顯示卡 | 有 |
+| HAP R（BC7） | 直接交給顯示卡，沒有順播檔 | 可能有 |
+| DXV3 一般畫質 | 直接交給顯示卡 | 依檔案標示 |
+| DXV3 高畫質 | 由 `ffmpeg` 解碼，要先產生順播檔 | 依檔案標示 |
+| MP4（H.264、H.265） | 由 `ffmpeg` 解碼，要先產生順播檔 | 無 |
+
+每支檔案都會標示格式與有無 Alpha。檢查整首後還會分出「有透明」與「全不透明」。
+
+只讀當下需要的影格，不會整支載入，適合數十 GB 的檔案。後兩種需要把 `ffmpeg`（Windows 為 `ffmpeg.exe`）放在程式旁邊，或已安裝在系統中。
 
 ## 使用
 1. `stage.json`（舞台檔）和程式放在同一個資料夾
@@ -16,13 +28,22 @@ HAP 只由 CPU 解壓，材質直接交給顯示卡。檔案只讀當下需要�
 
 有聲音時聲音不停，影像來不及就略過幾格；沒有聲音時影像放慢。播放時下方會顯示硬碟、解壓與上傳的耗時，可看出瓶頸。
 
-預設放在 `%LOCALAPPDATA%\hap-stage-cache`，可在程式內換位置或刪除，也可用環境變數 `HAP_STAGE_CACHE` 指定。BC7（HAP R）不支援。
+MP4 的重複格因為有損壓縮不會完全相同，改以「變化量遠小於前後幾格」判斷。
+
+預設放在 `%LOCALAPPDATA%\hap-stage-cache`，可在程式內換位置或刪除，也可用環境變數 `HAP_STAGE_CACHE` 指定。
 
 ## 有順播檔的歌
 右上清單列出做過順播檔的歌（記在順播檔資料夾的 `songs.json`），點歌名即切換，會重新讀原始資料夾，所以會用到最新輸出的版本。原始檔必須還在。「刪除」只刪那首歌的順播檔。
 
-## 升降台
-右側拉桿調整每座台的高度，0 為與平台齊平，立屏與地屏一起移動。「露出立面」讓 A／B／C 與梯立面同時可見。設定自動記住（`lifts.json`）。
+清單只列目前場次的歌。
+
+## 後台（換場次）
+上方「後台」。每個場次各自記住螢幕、機關、陣型、視角與機關位置，存在 `%LOCALAPPDATA%\hap-stage-shows`，更新程式不會消失；可匯出給別台電腦。
+
+1. 新增場次，匯入 FBX／OBJ 模型（或拖進視窗）。物件名稱帶像素尺寸（`main_1920x1080`）會自動建成螢幕；沒有模型可用「加長方形螢幕」
+2. 螢幕：名稱、像素、檔名關鍵字、貼圖方向。畫面上的箭頭朝向影片上方
+3. 機關：點選會一起動的零件（Shift 多選）建立，可升降、左右、前後、水平旋轉
+4. 陣型與視角：把機關位置、鏡頭角度存成按鈕
 
 ## 檢查內容
 - 載入後立即顯示：格數是否一致、缺格、尺寸、影格率、有沒有聲音軌、聲音與畫面長度差
@@ -34,11 +55,12 @@ HAP 只由 CPU 解壓，材質直接交給顯示卡。檔案只讀當下需要�
 - `hap-stage --bench 資料夾`：測試硬碟讀取加解壓的極限速度
 
 ## 舞台檔格式
-`{"fps":30,"screens":[{"id","name","width","height","aliases":["檔名關鍵字"],"vertices":[x,y,z,u,v,…]}]}`
-
-升降台為選填：`"lifts":[{"name","group","max","base","outline":[x,z,x,z,…]}]`，並在螢幕加上 `"parts":[…]`，標示每個三角形屬於第幾座台（-1 為固定）。
-
-每 3 個頂點一個三角形，單位公尺、Y 向上，v 由上往下，從正面看為逆時針。舞台檔含專案資料，不放進版本庫。
+由後台產生的 JSON，欄位見 `src/stage.rs`。零件頂點為 `x,y,z,u,v`，每 3 點一個三角形，單位公尺、Y 向上，v 由上往下。舊版（頂點直接放在螢幕裡）仍可讀取。舞台檔含專案資料，不放進版本庫。
 
 ## 建置
 `cargo build --release`。Linux 上建 Windows 版：`cargo build --release --target x86_64-pc-windows-gnu`（需 mingw-w64）。Linux 需 `libasound2-dev`。
+
+精簡版 ffmpeg（只解 H.264、H.265、DXV）：FFmpeg 7.1.1，`--disable-everything --disable-autodetect --disable-network --enable-decoder=h264,hevc,dxv --enable-demuxer=mov --enable-parser=h264,hevc --enable-encoder=rawvideo --enable-muxer=rawvideo --enable-protocol=file,pipe --enable-filter=scale,format,null,setparams`。
+
+## 授權
+`src/dxv.rs` 移植自 FFmpeg，採 LGPL 2.1 以上。隨附的 `ffmpeg` 同為 LGPL 2.1 以上。
